@@ -16,6 +16,11 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(client_key(request,trusted_networks('127.0.0.1')), '198.51.100.8')
         request.headers.getlist.assert_not_called()
 
+    def test_only_the_configured_proxy_peer_may_forward(self):
+        networks=trusted_networks('172.28.0.3/32')
+        self.assertEqual(client_key(self.request('172.28.0.10',['203.0.113.5']),networks),'172.28.0.10')
+        self.assertEqual(client_key(self.request('172.28.0.3',['203.0.113.5']),networks),'203.0.113.5')
+
     def test_trusted_proxy_requires_one_valid_address(self):
         networks=trusted_networks('127.0.0.1, 10.0.0.0/8')
         self.assertEqual(client_key(self.request('127.0.0.1',['2001:db8::1']),networks),'2001:db8::1')

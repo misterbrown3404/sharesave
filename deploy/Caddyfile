@@ -1,0 +1,29 @@
+{
+	admin off
+	auto_https disable_redirects
+	skip_install_trust
+	servers {
+		protocols h1 h2
+	}
+}
+
+https://sharesave.test:8443 {
+	tls internal
+	log {
+		output discard
+	}
+	request_body {
+		max_size 64KB
+	}
+	reverse_proxy sharesave:8000 {
+		# Overwrite, never append to, client-supplied forwarding headers.
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto https
+		header_up X-Forwarded-Host {host}
+		header_down -Server
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 60s
+		}
+	}
+}

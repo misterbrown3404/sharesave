@@ -7,12 +7,14 @@ See [CONTINUATION.md](CONTINUATION.md) for priorities, completion criteria, rele
 - [x] Docker build context allowlist, private Compose port, and Linux egress smoke-test script added.
 - [x] Docker Desktop Linux/arm64 smoke test: rules loaded, app capabilities dropped, loopback/link-local/private probes blocked, public HTTPS and homepage reachable (17 December 2026).
 - [x] Container inspection and transfer of the public Python license file (13,804 bytes, 17 December 2026).
-- [ ] Independently review the firewall on the target deployment environment.
+- [ ] Independently review the firewall and reverse-proxy configuration on the target deployment environment.
 - [x] Transactional SQLite request, concurrency, and byte quotas across workers sharing one local DB; separate-process tests and Docker real-file transfer passed.
 - [x] Explicit MIME allowlist and leading-byte signature checks before download response; spoofed/active content tests and Docker transfer passed.
 - [x] Incomplete prefix/body tests confirm errors and transfer-slot cleanup.
 - [x] ASGI client-send failure test confirms connection and quota-lease cleanup; trusted-proxy header parsing and spoofing tests pass.
-- [ ] Configure and validate an actual trusted reverse proxy, test mobile disconnects, design multi-host quotas if scaling beyond one host, complete document/content safety verification, isolate worker pools and obtain independent security review. Public deployment blocked until these gates pass.
+- [x] Private Caddy 2.11.9 TLS reverse-proxy trial: app port unpublished, internal-CA HTTPS and hardened headers verified, 64 KB body cap (128 KiB rejected with 413), URL-free proxy access logs, and app unreachable from a separate bridge network (17 December 2026, Docker Desktop 29.9.1 / Compose v5.6.0, Linux/arm64).
+- [x] Trusted-proxy identity integration probes through the TLS proxy: spoofed/chained `X-Forwarded-For` values create no extra buckets, two distinct clients get distinct quota buckets, and a direct untrusted peer cannot spoof identity (17 December 2026).
+- [ ] Harden and validate the production reverse-proxy/TLS path (public certificate, proxy egress restriction, healthcheck and resource limits, real external client test, host-level network isolation), test mobile disconnects, design multi-host quotas if scaling beyond one host, complete document/content safety verification, isolate worker pools and obtain independent security review. Public deployment blocked until these gates pass.
 - [ ] Android physical-device test: install PWA, share permitted direct file URL, test auto mode.
 - [ ] iOS physical-device test: create and distribute Shortcut, verify permission prompts and file saving.
 - [x] Narrow public `mastodon.social` status media adapter using the documented public status API and deterministic fixtures; user permission required. No private statuses, other instances or platform claims.

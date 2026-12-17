@@ -16,7 +16,7 @@ ShareSave is a web-first downloader for files the user is allowed to save. It cu
 | `identity.py` | Quota identity from socket peer, or a single proxy-overwritten `X-Forwarded-For` IP from a configured trusted peer |
 | `web/index.html`, `web/style.css`, `web/app.js` | Semantic single-page UI, forest/lime visual system, motion and reduced-motion behavior, fetch and browser handoff |
 | `web/manifest.json`, `web/sw.js` | Installable PWA shell and Android GET share target |
-| `deploy/` | Private Docker trial, startup nftables egress rules, Linux smoke test |
+| `deploy/` | Private Docker trial: Caddy 2.11 TLS proxy (`Caddyfile`), startup nftables egress rules, probe client (`probe_client.py`), Linux smoke test |
 | `tests/` | Unit and ASGI tests; mocked upstream fixtures unless a Docker smoke test says otherwise |
 
 There are no frontend build dependencies. Python dependencies are in `requirements.txt`. Keep this modular stack unless a source requirement justifies a change, and record that rationale.
@@ -26,6 +26,9 @@ There are no frontend build dependencies. Python dependencies are in `requiremen
 ```text
 Paste or Android share / iOS Shortcut open
   -> web/app.js parses a URL (no background clipboard read)
+  -> HTTPS terminates at Caddy (trial: sharesave.test:8443 inside, 127.0.0.1:18443 on host)
+     Caddy overwrites X-Forwarded-For with the observed client IP
+  -> app trusts only the proxy peer 172.28.0.3 and derives quota identity from that header
   -> POST /api/inspect {url} OR POST /api/mastodon {url}
   -> user sees real file metadata or selects a returned attachment
   -> POST /api/file {url}
@@ -42,8 +45,9 @@ The UI state sequence is **inspecting → ready/choose attachment → receiving 
 ## Security boundaries already in code
 
 - `destination()` rejects non-HTTPS, credentials, custom ports, redirects, non-global DNS answers, and malformed hostnames. `PinnedHTTPS` connects to the validated IP with the original hostname for TLS. Docker's `deploy/egress.nft` adds a network boundary: new outbound connections are limited to public HTTPS plus Docker DNS; the process starts only after rules load and drops to UID 10001. The rules were smoke-tested on Docker Desktop Linux/arm64, not independently reviewed for a target host.
+- The Compose trial runs Caddy 2.11.9 as a TLS reverse proxy with an internal CA on container port 8443, published only on `127.0.0.1:18443`. It disables HTTP/3 and the admin API, caps request bodies at 64 KB, discards access logs, strips the upstream `Server` header, and overwrites `X-Forwarded-For` with `{remote_host}`. The app publishes no port. The network is `172.28.0.0/24`: app `172.28.0.2`, proxy `172.28.0.3` (alias `sharesave.test`). Probe containers confirmed spoofed/chained headers create no new quota buckets, distinct clients get distinct buckets, an untrusted direct peer cannot spoof identity, and a container on a separate bridge network cannot reach the app. The trial still uses a local CA; the proxy has default bridge egress, no resource limits and no healthcheck; no real external client path has been validated.
 - `quotas.py` uses SQLite `BEGIN IMMEDIATE` transactions. Limits: 12 requests per identity and 120 global per minute; 2 active per identity and 4 global; 128 MiB per identity and 1 GiB global per hour. GET reserves its declared full size before streaming. Failed/cancelled transfers consume that reservation. A 120-second lease cleans up after a dead worker. DB failure stops new operations. Default file: `/tmp/sharesave-quota.sqlite3`; override with `SHARESAVE_QUOTA_DB`. Workers must use the same **local** DB; this is not a multi-host quota service. Docker `/tmp` is ephemeral.
-- `identity.py` ignores forwarded headers by default. `SHARESAVE_TRUSTED_PROXY_IPS` accepts narrowly scoped peer IP/CIDR values. Only a matching socket peer may supply one valid `X-Forwarded-For` address. A production proxy must overwrite, never append, that header and prevent direct access to the trusted proxy network. Uvicorn proxy-header parsing is disabled. No actual reverse proxy has been deployed or validated.
+- `identity.py` ignores forwarded headers by default. `SHARESAVE_TRUSTED_PROXY_IPS` accepts narrowly scoped peer IP/CIDR values; the Compose trial sets it to the static proxy peer `172.28.0.3`. Only a matching socket peer may supply one valid `X-Forwarded-For` address. Caddy overwrites that header in the trial, and probe tests confirm it; a production proxy must also overwrite, never append, and prevent direct access to the trusted proxy network. Uvicorn proxy-header parsing is disabled. A production proxy and external client path have not been validated.
 - `content.py` explicitly accepts common image/audio/video/document headers and UTF-8 text, rejects dangerous filename extensions, and compares the GET prefix with the reported MIME. ZIP-based Office types receive a ZIP container check only. This is **not** full document validation, malware scanning, archive inspection, or verification of all bytes. HEAD can show a file that later fails GET verification.
 - Server responses include no-store download caching, no-referrer, nosniff, frame denial, restrictive CSP, and permissions policy. The development server disables access logs; a future reverse proxy must also avoid logging shared URLs and query strings.
 
@@ -53,7 +57,7 @@ The UI state sequence is **inspecting → ready/choose attachment → receiving 
 2. Upstream HEAD and known Content-Length are required. Redirects, private addresses, custom ports, unknown media MIME values, active web content, and unsupported signatures fail honestly. Do not replace these failures with mock metadata or fake progress.
 3. A separate GET may differ from HEAD in name, MIME, size, or content. The browser currently uses the inspected filename; design an explicit consistency contract before claiming stronger verification.
 4. An ASGI client-send failure test shows upstream close and lease release. Real Android/iPhone cancellation and disconnect behavior is untested.
-5. The private Docker trial binds only to localhost (default host port 8001). It is not a public deployment design. Docker smoke tests use a public Python license text file and depend on live network access.
+5. The private Docker trial publishes only the Caddy proxy on localhost (default host port 18443, HTTPS with an internal CA); the app has no published port. It is not a public deployment design. The proxy still has default bridge egress and no resource limits or healthcheck. Docker smoke tests use a public Python license text file and depend on live network access.
 6. No physical Android share-target or iOS Shortcut test has been recorded. The iOS page is manual instructions, not a distributed Shortcut.
 7. No source-specific legal/terms review or live Mastodon integration result has been recorded beyond deterministic fixtures. Avoid invented coverage.
 
@@ -63,7 +67,9 @@ The UI state sequence is **inspecting → ready/choose attachment → receiving 
 
 Build a private test deployment with a TLS-terminating reverse proxy in front of one ShareSave container. Keep the app unreachable directly from outside that proxy. Configure the proxy to replace `X-Forwarded-For` with its observed client IP, disable URL/query logging, bound request-body size, and set sensible connection timeouts. Set `SHARESAVE_TRUSTED_PROXY_IPS` to the proxy's actual socket peer address, not a broad Docker subnet if avoidable. Keep Uvicorn `--no-proxy-headers`.
 
-**Verify:** a direct client cannot reach the app; spoofed or chained forwarding headers do not change quota identity; two distinct real clients get distinct buckets; malformed proxy headers fail closed; TLS and rate-limit behavior work through the proxy. Repeat the nftables public/private/metadata egress probes on the target Linux environment. Have someone independent review SSRF, egress rules, quota identity, credentials/logging, container capabilities, and request limits. Record the reviewed deployment configuration. Do not publish arbitrary URL fetching before sign-off.
+**Local trial completed 17 December 2026:** `deploy/compose.private.yml` now runs Caddy 2.11.9 in front of the app on `127.0.0.1:18443`, with the app unpublished, trusted proxy `172.28.0.3`, internal-CA TLS, 64 KB body cap, discarded access logs, stripped `Server` header, and HTTP/3 disabled. `./deploy/verify-docker.sh` passed certificate/header checks, cross-network direct-access denial, egress/capability probes, URL-free log check, 413 body-limit check, a 13,804-byte transfer through TLS, and three identity probes (spoofed/chained header exhaustion, distinct second client, untrusted direct peer). Still open for production: public TLS certificate, proxy egress restriction, healthcheck/resource limits, host-level isolation, validation with real external clients, and independent security review.
+
+**Verify:** a direct client cannot reach the app; spoofed or chained forwarding headers do not change quota identity; two distinct real clients get distinct buckets; malformed proxy headers fail closed; TLS and rate-limit behavior work through the proxy. Repeat the nftables public/private/metadata egress probes on the target Linux environment. Have someone independent review SSRF, egress rules, quota identity, credentials/logging, container capabilities, proxy hardening, and request limits. Record the reviewed deployment configuration. Do not publish arbitrary URL fetching before sign-off.
 
 ### 2. Full content and transfer policy
 
@@ -93,6 +99,6 @@ sh -n deploy/start.sh deploy/verify-docker.sh
 ./deploy/verify-docker.sh
 ```
 
-The first four checks are local. The Docker script builds a temporary container on host port 18080, checks loaded firewall rules and dropped capabilities, probes denied private/public HTTPS destinations, runs real inspect/file transfer, and tears down the trial. Docker Desktop's CLI may live at `/Applications/Docker.app/Contents/Resources/bin/docker` when `docker` is absent from `PATH`; the script detects it. A local app can be started with `.venv/bin/uvicorn server:app --host 127.0.0.1 --port 8000 --no-access-log --no-proxy-headers` and opened at `http://127.0.0.1:8000`.
+The first four checks are local. The Docker script builds the app image and a Caddy TLS proxy, publishes only the proxy on `127.0.0.1:18443`, reads the proxy's internal CA, verifies TLS and hardened headers, checks the app has no published port and is unreachable from a separate bridge network, checks the app's loaded firewall rules and dropped capabilities, probes denied private/public HTTPS destinations, confirms request URLs are absent from proxy logs, checks a 128 KiB body receives HTTP 413, transfers the Python license file through the proxy, runs the three identity probes (spoofed/chained headers, distinct client, untrusted direct peer), and tears the trial down with its volumes. It requires Docker Desktop's CLI (which may live at `/Applications/Docker.app/Contents/Resources/bin/docker` when `docker` is absent from `PATH`; the script detects it) and external network access. A local app can be started with `.venv/bin/uvicorn server:app --host 127.0.0.1 --port 8000 --no-access-log --no-proxy-headers` and opened at `http://127.0.0.1:8000`.
 
 After **each** implementation phase, run relevant tests, manually check the affected permitted-source flow, update `README.md` and `TASKS.md`, and record unverified limits. Keep public deployment blocked until the README security gates and independent review are complete.
