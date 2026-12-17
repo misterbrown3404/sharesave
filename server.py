@@ -2,6 +2,7 @@
 import http.client, ipaddress, socket, ssl, re, threading, time, json, os, sqlite3
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path
+from typing import Optional
 from urllib.parse import urlsplit, unquote, quote
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
@@ -23,6 +24,11 @@ dns_pool=ThreadPoolExecutor(max_workers=DNS_WORKERS,thread_name_prefix='sharesav
 app=FastAPI(title='ShareSave direct-file MVP',docs_url=None,redoc_url=None)
 class Input(BaseModel):
     url: str=Field(min_length=8,max_length=4096)
+
+class FileInput(Input):
+    expected_name: Optional[str]=Field(default=None,max_length=200)
+    expected_mime: Optional[str]=Field(default=None,max_length=100)
+    expected_size: Optional[int]=Field(default=None,ge=0,le=LIMIT)
 
 def mastodon_id(raw):
     u=urlsplit(raw)
@@ -200,11 +206,16 @@ def inspect(data:Input,request:Request):
     finally:release(token)
 
 @app.post('/api/file')
-def file(data:Input,request:Request):
+def file(data:FileInput,request:Request):
     token=acquire(request)
     deadline=time.monotonic()+DEADLINE
     try:
         c,r,meta=source(data.url,'GET',deadline)
+        if ((data.expected_name is not None and data.expected_name!=meta['name']) or
+            (data.expected_mime is not None and data.expected_mime!=meta['mime']) or
+            (data.expected_size is not None and data.expected_size!=meta['size'])):
+            c.close()
+            raise HTTPException(409,'The file changed since inspection. Inspect the link again.')
         check_text=None
         try:
             prefix=b''

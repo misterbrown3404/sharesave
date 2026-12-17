@@ -103,7 +103,25 @@ echo 'Proxy rejected a 128 KiB request body (HTTP 413).'
 
 SOURCE='https://raw.githubusercontent.com/python/cpython/main/LICENSE'
 INSPECT=$(curl -fsS --cacert "$CA" --resolve "$RESOLVE" -H 'Content-Type: application/json' --data "{\"url\":\"$SOURCE\"}" "$BASE/api/inspect")
-curl -fsS --cacert "$CA" --resolve "$RESOLVE" -H 'Content-Type: application/json' --data "{\"url\":\"$SOURCE\"}" -D "$HEADERS_TMP" "$BASE/api/file" -o "$FILE_TMP"
+FILE_PAYLOAD=$(python3 - "$INSPECT" "$SOURCE" <<'PY'
+import json, sys
+meta = json.loads(sys.argv[1])
+print(json.dumps({'url': sys.argv[2], 'expected_name': meta['name'], 'expected_mime': meta['mime'], 'expected_size': meta['size']}))
+PY
+)
+STALE_PAYLOAD=$(python3 - "$INSPECT" "$SOURCE" <<'PY'
+import json, sys
+meta = json.loads(sys.argv[1])
+print(json.dumps({'url': sys.argv[2], 'expected_name': meta['name'], 'expected_mime': meta['mime'], 'expected_size': meta['size'] + 1}))
+PY
+)
+STALE_CODE=$(curl -sS --cacert "$CA" --resolve "$RESOLVE" -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' --data "$STALE_PAYLOAD" "$BASE/api/file")
+if [ "$STALE_CODE" != 409 ]; then
+  echo "Changed inspection metadata was not rejected: HTTP $STALE_CODE" >&2
+  exit 1
+fi
+echo 'Changed inspection metadata rejected with HTTP 409.'
+curl -fsS --cacert "$CA" --resolve "$RESOLVE" -H 'Content-Type: application/json' --data "$FILE_PAYLOAD" -D "$HEADERS_TMP" "$BASE/api/file" -o "$FILE_TMP"
 grep -qi '^x-sharesave-name: LICENSE' "$HEADERS_TMP"
 grep -qi '^x-sharesave-mime: text/plain' "$HEADERS_TMP"
 python3 - "$INSPECT" "$FILE_TMP" <<'PY'

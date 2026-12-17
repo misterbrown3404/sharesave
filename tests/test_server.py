@@ -198,6 +198,36 @@ class Tests(unittest.TestCase):
         con.close.assert_called()
         with server.quotas.transaction() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_changed_get_metadata_rejected_before_streaming(self):
+        base={'url':'https://example.com/a.txt','expected_name':'a.txt','expected_mime':'text/plain','expected_size':3}
+        meta={'name':'a.txt','size':3,'host':'example.com','mime':'text/plain'}
+        for field,value in [('expected_name','other.txt'),('expected_mime','text/csv'),('expected_size',4)]:
+            with self.subTest(field=field):
+                con=MagicMock();r=MagicMock()
+                payload=dict(base);payload[field]=value
+                with patch('server.source',return_value=(con,r,meta)):
+                    res=TestClient(server.app).post('/api/file',json=payload)
+                self.assertEqual(res.status_code,409)
+                self.assertIn('changed since inspection',res.json()['detail'])
+                con.close.assert_called()
+                r.read1.assert_not_called()
+                with server.quotas.transaction() as db:
+                    self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_matching_or_omitted_expected_metadata_transfers(self):
+        meta={'name':'a.txt','size':3,'host':'example.com','mime':'text/plain'}
+        for payload in [
+            {'url':'https://example.com/a.txt','expected_name':'a.txt','expected_mime':'text/plain','expected_size':3},
+            {'url':'https://example.com/a.txt'},
+        ]:
+            with self.subTest(payload=payload):
+                con=MagicMock();r=MagicMock();r.read1.return_value=b'abc'
+                with patch('server.source',return_value=(con,r,meta)):
+                    res=TestClient(server.app).post('/api/file',json=payload)
+                self.assertEqual(res.status_code,200)
+                self.assertEqual(res.content,b'abc')
+                con.close.assert_called()
+                with server.quotas.transaction() as db:
+                    self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
     def test_byte_quota_failure_releases_lease(self):
         con=MagicMock();r=MagicMock();r.read1.return_value=b'abc'
         meta={'name':'a.txt','size':3,'host':'example.com','mime':'text/plain'}
