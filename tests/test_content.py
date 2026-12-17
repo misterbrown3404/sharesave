@@ -26,6 +26,7 @@ class ContentTests(unittest.TestCase):
             ('application/pdf', b'PK\x03\x04not a PDF'),
             ('application/octet-stream', b'<script>alert(1)</script>'),
             ('text/plain', b'<!doctype html><html>'),
+            ('text/plain', b'hello <html>world'),
             ('text/plain', b'abc\x00def'),
             ('text/plain', b'\xff invalid UTF-8'),
         ]
@@ -33,6 +34,7 @@ class ContentTests(unittest.TestCase):
             with self.subTest(mime=mime):
                 with self.assertRaises(ValueError):
                     verify_prefix(mime, body)
+        verify_prefix('text/plain', b'5 < 6 and x > 2; see <book>')
         self.assertIsNone(signature(b'<svg></svg>'))
 
     def test_text_stream_verifier_handles_split_utf8_and_bad_tails(self):
@@ -51,6 +53,21 @@ class ContentTests(unittest.TestCase):
         check(b'\xc3')
         with self.assertRaises(ValueError):
             check(b'', final=True)
+
+    def test_active_markup_is_detected_across_stream_chunks(self):
+        prefix = b'a' * 511 + b'<'
+        verify_prefix('text/plain', prefix)
+        check = text_stream_verifier(prefix)
+        with self.assertRaises(ValueError):
+            check(b'html><script>alert(1)</script>')
+        check = text_stream_verifier(b'plain text ')
+        check(b'comparison 5 < 6; less than <book>')
+        check(b' more text <sc')
+        with self.assertRaises(ValueError):
+            check(b'ript>alert(1)</script>')
+        check = text_stream_verifier(b'ok')
+        with self.assertRaises(ValueError):
+            check(b'<HTML>')
 
 
 if __name__ == '__main__':

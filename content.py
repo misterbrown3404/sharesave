@@ -24,6 +24,13 @@ DANGEROUS_EXTENSIONS = {
     '.html', '.htm', '.xhtml', '.svg', '.js', '.mjs', '.xml',
     '.exe', '.bat', '.cmd', '.ps1', '.sh', '.jar', '.apk', '.dmg',
 }
+ACTIVE_MARKERS = (b'<!doctype html', b'<html', b'<script', b'<svg', b'<?xml')
+_MARKER_OVERLAP = max(map(len, ACTIVE_MARKERS)) - 1
+
+
+def has_active_markup(data):
+    folded = data.lower()
+    return any(marker in folded for marker in ACTIVE_MARKERS)
 
 
 def signature(data):
@@ -56,8 +63,7 @@ def verify_prefix(mime, data, final=False):
         if b'\x00' in data:raise ValueError('Text response contains binary data.')
         try:codecs.getincrementaldecoder('utf-8')().decode(data, final=final)
         except UnicodeDecodeError:raise ValueError('Text response is not UTF-8.')
-        start=data.lstrip(b'\xef\xbb\xbf \t\r\n').lower()
-        if start.startswith((b'<!doctype html', b'<html', b'<script', b'<svg', b'<?xml')):
+        if has_active_markup(data):
             raise ValueError('Active web content is not supported.')
         return
     detected=signature(data)
@@ -80,11 +86,17 @@ def verify_prefix(mime, data, final=False):
 
 
 def text_stream_verifier(prefix):
-    """Continue UTF-8/NUL validation across later chunks after prefix checks."""
+    """Continue UTF-8/NUL and active-markup validation after prefix checks."""
     decoder = codecs.getincrementaldecoder('utf-8')()
     decoder.decode(prefix, final=False)
+    overlap = prefix[-_MARKER_OVERLAP:].lower()
     def check(chunk, final=False):
+        nonlocal overlap
         if b'\x00' in chunk:raise ValueError('Text response contains binary data.')
+        if chunk:
+            window = overlap + chunk.lower()
+            if has_active_markup(window):raise ValueError('Active web content is not supported.')
+            overlap = window[-_MARKER_OVERLAP:]
         try:decoder.decode(chunk, final=final)
         except UnicodeDecodeError:raise ValueError('Text response is not UTF-8.')
     return check

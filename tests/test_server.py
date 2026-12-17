@@ -164,10 +164,10 @@ class Tests(unittest.TestCase):
         self.assertEqual(res.headers['x-sharesave-mime'],'text/plain')
         self.assertEqual(res.headers['content-length'],'513')
     def test_streamed_text_failure_aborts_and_releases(self):
-        for chunk in [b'\x00',b'\xff']:
+        for chunk in [b'\x00',b'\xff',b'<script>alert(1)</script>']:
             with self.subTest(chunk=chunk):
                 con=MagicMock();r=MagicMock();r.read1.side_effect=[b'a'*512,chunk]
-                meta={'name':'a.txt','size':513,'host':'example.com','mime':'text/plain'}
+                meta={'name':'a.txt','size':512+len(chunk),'host':'example.com','mime':'text/plain'}
                 with patch('server.source',return_value=(con,r,meta)):
                     with self.assertRaises(Exception):TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.txt'})
                 con.close.assert_called()
@@ -188,6 +188,16 @@ class Tests(unittest.TestCase):
             res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.txt'})
         self.assertEqual(res.status_code,422)
         con.close.assert_called()
+    def test_active_markup_in_text_prefix_rejected_before_headers(self):
+        con=MagicMock();r=MagicMock();r.read1.return_value=b'a'*100+b'<html>'+b'a'*406
+        meta={'name':'a.txt','size':600,'host':'example.com','mime':'text/plain'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.txt'})
+        self.assertEqual(res.status_code,422)
+        self.assertIn('Active web content',res.json()['detail'])
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
     def test_byte_quota_failure_releases_lease(self):
         con=MagicMock();r=MagicMock();r.read1.return_value=b'abc'
         meta={'name':'a.txt','size':3,'host':'example.com','mime':'text/plain'}
