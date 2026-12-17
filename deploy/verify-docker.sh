@@ -21,11 +21,12 @@ PORT=${SHARESAVE_HTTPS_PORT:-18443}
 export SHARESAVE_HTTPS_PORT=$PORT
 CA=$(mktemp "${TMPDIR:-/tmp}/sharesave-ca.XXXXXX")
 FILE_TMP=$(mktemp "${TMPDIR:-/tmp}/sharesave-file.XXXXXX")
+HEADERS_TMP=$(mktemp "${TMPDIR:-/tmp}/sharesave-headers.XXXXXX")
 OUTSIDE_NET="sharesave-outside-check-$$"
 cleanup() {
   dc down -v >/dev/null 2>&1 || true
   docker_trial network rm "$OUTSIDE_NET" >/dev/null 2>&1 || true
-  rm -f "$CA" "$FILE_TMP"
+  rm -f "$CA" "$FILE_TMP" "$HEADERS_TMP"
 }
 trap cleanup EXIT HUP INT TERM
 
@@ -79,6 +80,10 @@ HEADERS=$(curl -fsS --cacert "$CA" --resolve "$RESOLVE" -D - -o /dev/null "$BASE
 printf '%s' "$HEADERS" | grep -qi '^content-security-policy:'
 printf '%s' "$HEADERS" | grep -qi '^x-content-type-options: nosniff'
 printf '%s' "$HEADERS" | grep -qi '^referrer-policy: no-referrer'
+if printf '%s' "$HEADERS" | grep -qi '^server:'; then
+  echo "Upstream Server header leaked through the proxy." >&2
+  exit 1
+fi
 echo 'TLS homepage returned HTTP 200 with verified certificate and hardened headers.'
 
 TOKEN="sharesave-url-token-$$"
@@ -98,7 +103,9 @@ echo 'Proxy rejected a 128 KiB request body (HTTP 413).'
 
 SOURCE='https://raw.githubusercontent.com/python/cpython/main/LICENSE'
 INSPECT=$(curl -fsS --cacert "$CA" --resolve "$RESOLVE" -H 'Content-Type: application/json' --data "{\"url\":\"$SOURCE\"}" "$BASE/api/inspect")
-curl -fsS --cacert "$CA" --resolve "$RESOLVE" -H 'Content-Type: application/json' --data "{\"url\":\"$SOURCE\"}" "$BASE/api/file" -o "$FILE_TMP"
+curl -fsS --cacert "$CA" --resolve "$RESOLVE" -H 'Content-Type: application/json' --data "{\"url\":\"$SOURCE\"}" -D "$HEADERS_TMP" "$BASE/api/file" -o "$FILE_TMP"
+grep -qi '^x-sharesave-name: LICENSE' "$HEADERS_TMP"
+grep -qi '^x-sharesave-mime: text/plain' "$HEADERS_TMP"
 python3 - "$INSPECT" "$FILE_TMP" <<'PY'
 import json
 import sys

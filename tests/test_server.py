@@ -1,5 +1,6 @@
 import unittest, time, tempfile, sqlite3, asyncio, json
 from unittest.mock import patch,MagicMock
+from urllib.parse import quote
 from fastapi.testclient import TestClient
 from fastapi import HTTPException
 import server
@@ -12,6 +13,16 @@ class Tests(unittest.TestCase):
     def tearDown(self):
         server.quotas=self.previous_quotas
         self.tempdir.cleanup()
+    def mastodon_response(self,payload,headers=None,get_all=None,status=200):
+        con=MagicMock();response=con.getresponse.return_value;response.status=status
+        values={'Content-Type':'application/json','Content-Length':str(len(payload))}
+        if headers:values.update(headers)
+        response.getheader.side_effect=lambda key,default=None:values.get(key,default)
+        all_values={key:[value] for key,value in values.items()}
+        if get_all:all_values.update(get_all)
+        response.msg.get_all.side_effect=lambda key:all_values.get(key)
+        response.read.side_effect=lambda amount:payload[:amount]
+        return con,response
     def test_private_and_invalid(self):
         for u in ['http://example.com/a','https://user:pw@example.com/a','https://example.com:444/a','https://localhost/a']:
             with self.assertRaises(HTTPException):server.destination(u)
@@ -107,16 +118,86 @@ class Tests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code,503)
         self.assertEqual(ctx.exception.detail,'Download quota store is unavailable.')
     def test_mastodon_adapter_public_only(self):
-        con=MagicMock();response=con.getresponse.return_value;response.status=200
-        response.getheader.return_value='application/json'
-        response.read.return_value=b'{"visibility":"public","media_attachments":[{"url":"https://files.example.org/a.jpg","type":"image","description":"Photo"}]}'
+        payload=b'{"visibility":"public","media_attachments":[{"url":"https://files.example.org/a.jpg","type":"image","description":"Photo"},{"url":"https://files.example.org/a.jpg","type":"image"}]}'
+        con,response=self.mastodon_response(payload)
         with patch('server.destination',return_value=('mastodon.social','93.184.216.34','/')),patch('server.PinnedHTTPS',return_value=con):
             result=server.mastodon_attachments('https://mastodon.social/@someone/123')
         self.assertEqual(result['options'][0]['url'],'https://files.example.org/a.jpg')
-        response.read.return_value=b'{"visibility":"private","media_attachments":[]}'
+        self.assertEqual(len(result['options']),1)
+        with patch('server.destination',return_value=('mastodon.social','93.184.216.34','/')),patch('server.PinnedHTTPS',return_value=con):
+            self.assertEqual(server.mastodon_attachments('https://mastodon.social/@someone/123/')['options'][0]['url'],'https://files.example.org/a.jpg')
+        con,response=self.mastodon_response(b'{"visibility":"private","media_attachments":[]}')
         with patch('server.destination',return_value=('mastodon.social','93.184.216.34','/')),patch('server.PinnedHTTPS',return_value=con):
             with self.assertRaises(HTTPException):server.mastodon_attachments('https://mastodon.social/@someone/123')
         with self.assertRaises(HTTPException):server.mastodon_id('https://other.example/@someone/123')
+    def test_mastodon_response_hardening(self):
+        good=b'{"visibility":"public","media_attachments":[{"url":"https://files.example.org/a.jpg","type":"image"}]}'
+        cases=[
+            ({'Content-Length':None},None),
+            ({'Transfer-Encoding':'chunked'},None),
+            ({'Content-Encoding':'gzip'},None),
+            ({'Content-Length':'262145'},None),
+            ({'Content-Length':str(len(good)+5)},None),
+            ({}, {'Content-Length':['1','2']}),
+        ]
+        for headers,get_all in cases:
+            with self.subTest(headers=headers,get_all=get_all):
+                con,response=self.mastodon_response(good,headers,get_all)
+                if headers.get('Content-Length',0) is None:response.getheader.side_effect=lambda key,default=None:{'Content-Type':'application/json'}.get(key,default)
+                with patch('server.destination',return_value=('mastodon.social','93.184.216.34','/')),patch('server.PinnedHTTPS',return_value=con):
+                    with self.assertRaises(HTTPException) as ctx:server.mastodon_attachments('https://mastodon.social/@someone/123')
+                self.assertEqual(ctx.exception.status_code,502)
+        con,response=self.mastodon_response(b'[]')
+        with patch('server.destination',return_value=('mastodon.social','93.184.216.34','/')),patch('server.PinnedHTTPS',return_value=con):
+            with self.assertRaises(HTTPException) as ctx:server.mastodon_attachments('https://mastodon.social/@someone/123')
+        self.assertEqual(ctx.exception.status_code,502)
+    def test_text_stream_validates_split_utf8_and_returns_metadata(self):
+        con=MagicMock();r=MagicMock()
+        prefix=b'a'*511+b'\xc3'
+        r.read1.side_effect=[prefix,b'\xa9']
+        meta={'name':'café.txt','size':513,'host':'example.com','mime':'text/plain'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.txt'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,b'a'*511+'é'.encode())
+        self.assertEqual(res.headers['x-sharesave-name'],quote('café.txt',safe=''))
+        self.assertEqual(res.headers['x-sharesave-mime'],'text/plain')
+        self.assertEqual(res.headers['content-length'],'513')
+    def test_streamed_text_failure_aborts_and_releases(self):
+        for chunk in [b'\x00',b'\xff']:
+            with self.subTest(chunk=chunk):
+                con=MagicMock();r=MagicMock();r.read1.side_effect=[b'a'*512,chunk]
+                meta={'name':'a.txt','size':513,'host':'example.com','mime':'text/plain'}
+                with patch('server.source',return_value=(con,r,meta)):
+                    with self.assertRaises(Exception):TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.txt'})
+                con.close.assert_called()
+                with server.quotas.transaction() as db:
+                    self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_truncated_final_text_sequence_aborts(self):
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[b'a'*512,b'\xc3']
+        meta={'name':'a.txt','size':513,'host':'example.com','mime':'text/plain'}
+        with patch('server.source',return_value=(con,r,meta)):
+            with self.assertRaises(Exception):TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.txt'})
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_incomplete_text_prefix_rejected_before_headers(self):
+        con=MagicMock();r=MagicMock();r.read1.return_value=b'a'*511+b'\xc3'
+        meta={'name':'a.txt','size':512,'host':'example.com','mime':'text/plain'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.txt'})
+        self.assertEqual(res.status_code,422)
+        con.close.assert_called()
+    def test_byte_quota_failure_releases_lease(self):
+        con=MagicMock();r=MagicMock();r.read1.return_value=b'abc'
+        meta={'name':'a.txt','size':3,'host':'example.com','mime':'text/plain'}
+        with patch('server.source',return_value=(con,r,meta)),patch('quotas.CLIENT_BYTES',2):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.txt'})
+        self.assertEqual(res.status_code,429)
+        self.assertIn('allowance',res.json()['detail'])
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
     def test_dns_deadline_is_bounded(self):
         def slow_dns(*args,**kwargs):
             time.sleep(.06)

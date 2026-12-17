@@ -50,11 +50,11 @@ def signature(data):
     return None
 
 
-def verify_prefix(mime, data):
+def verify_prefix(mime, data, final=False):
     if mime not in SUPPORTED_MIMES:raise ValueError('Unsupported file type.')
     if mime in TEXT_MIMES:
         if b'\x00' in data:raise ValueError('Text response contains binary data.')
-        try:codecs.getincrementaldecoder('utf-8')().decode(data, final=False)
+        try:codecs.getincrementaldecoder('utf-8')().decode(data, final=final)
         except UnicodeDecodeError:raise ValueError('Text response is not UTF-8.')
         start=data.lstrip(b'\xef\xbb\xbf \t\r\n').lower()
         if start.startswith((b'<!doctype html', b'<html', b'<script', b'<svg', b'<?xml')):
@@ -77,3 +77,14 @@ def verify_prefix(mime, data):
     elif mime == 'application/octet-stream':expected={'jpeg','png','gif','webp','wav','pdf','zip','iso','avif','heic','mp3','ogg','flac','webm','bmp','tiff','gzip','rar','tar'}
     else:expected=allowed.get(mime,set())
     if detected not in expected:raise ValueError('File contents do not match a supported file type.')
+
+
+def text_stream_verifier(prefix):
+    """Continue UTF-8/NUL validation across later chunks after prefix checks."""
+    decoder = codecs.getincrementaldecoder('utf-8')()
+    decoder.decode(prefix, final=False)
+    def check(chunk, final=False):
+        if b'\x00' in chunk:raise ValueError('Text response contains binary data.')
+        try:decoder.decode(chunk, final=final)
+        except UnicodeDecodeError:raise ValueError('Text response is not UTF-8.')
+    return check

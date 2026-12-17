@@ -8,7 +8,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.staticfiles import StaticFiles
 from quotas import SharedQuota, QuotaExceeded
-from content import SUPPORTED_MIMES, DANGEROUS_EXTENSIONS, verify_prefix
+from content import SUPPORTED_MIMES, DANGEROUS_EXTENSIONS, TEXT_MIMES, verify_prefix, text_stream_verifier
 from identity import trusted_networks, client_key
 
 ROOT=Path(__file__).parent/'web'
@@ -27,7 +27,7 @@ class Input(BaseModel):
 def mastodon_id(raw):
     u=urlsplit(raw)
     if u.scheme!='https' or u.netloc!='mastodon.social' or u.query or u.fragment:raise HTTPException(422,'Only public mastodon.social status links are supported.')
-    match=re.fullmatch(r'/@[A-Za-z0-9_]+/([0-9]+)',u.path)
+    match=re.fullmatch(r'/@[A-Za-z0-9_]+/([0-9]+)/?',u.path)
     if not match:raise HTTPException(422,'Use a public mastodon.social status link.')
     return match.group(1)
 def remaining(deadline):
@@ -151,18 +151,29 @@ def mastodon_attachments(raw,deadline=None):
         remaining(deadline)
         if response.status!=200:raise HTTPException(422,'Public status unavailable.')
         if (response.getheader('Content-Type') or '').split(';')[0].lower()!='application/json':raise HTTPException(502,'Unexpected status response.')
+        if (response.getheader('Content-Encoding','identity') or 'identity').lower()!='identity':raise HTTPException(502,'Unexpected status response encoding.')
+        if response.getheader('Transfer-Encoding'):raise HTTPException(502,'Unexpected status response transfer encoding.')
+        lengths=response.msg.get_all('Content-Length') if hasattr(response,'msg') else None
+        if lengths and len(lengths)!=1:raise HTTPException(502,'Ambiguous status response length.')
+        rawlen=response.getheader('Content-Length')
+        if rawlen is None or not re.fullmatch(r'[0-9]+',rawlen):raise HTTPException(502,'Status response length is required.')
+        size=int(rawlen)
+        if size>262144:raise HTTPException(502,'Status response too large.')
         conn.refresh_timeout()
-        payload=response.read(262145)
+        payload=response.read(size)
         remaining(deadline)
-        if len(payload)>262144:raise HTTPException(502,'Status response too large.')
+        if len(payload)!=size:raise HTTPException(502,'Incomplete status response.')
         data=json.loads(payload)
+        if not isinstance(data,dict) or not isinstance(data.get('media_attachments',[]),list):raise HTTPException(502,'Unexpected status response.')
         if data.get('visibility')!='public':raise HTTPException(422,'Only public statuses are supported.')
-        options=[]
+        options=[];seen=set()
         for attachment in data.get('media_attachments',[])[:4]:
+            if not isinstance(attachment,dict):continue
             url=attachment.get('url')
-            if not isinstance(url,str):continue
+            if not isinstance(url,str) or url in seen:continue
             try:destination(url,deadline)
             except HTTPException:continue
+            seen.add(url)
             options.append({'url':url,'type':str(attachment.get('type') or 'file')[:24], 'description':str(attachment.get('description') or '')[:160]})
         if not options:raise HTTPException(422,'No supported direct media attachments found on this public status.')
         return {'source':'mastodon.social','options':options}
@@ -194,6 +205,7 @@ def file(data:Input,request:Request):
     deadline=time.monotonic()+DEADLINE
     try:
         c,r,meta=source(data.url,'GET',deadline)
+        check_text=None
         try:
             prefix=b''
             target=min(512,meta['size'])
@@ -203,8 +215,9 @@ def file(data:Input,request:Request):
                 if time.monotonic()>=deadline:raise HTTPException(504,'Source request timed out.')
                 if not chunk:raise HTTPException(502,'Incomplete source transfer.')
                 prefix+=chunk
-            try:verify_prefix(meta['mime'],prefix)
+            try:verify_prefix(meta['mime'],prefix,len(prefix)==meta['size'])
             except ValueError as error:raise HTTPException(422,str(error))
+            check_text=text_stream_verifier(prefix) if meta['mime'] in TEXT_MIMES else None
             guarded(lambda:quotas.reserve_bytes(token,peer_of(request),meta['size']))
         except TimeoutError:c.close();raise HTTPException(504,'Source request timed out.')
         except (OSError,http.client.HTTPException):
@@ -214,17 +227,30 @@ def file(data:Input,request:Request):
         except Exception:c.close();raise
     except Exception:release(token);raise
     def stream():
+        held=b''
         try:
-            remaining=meta['size']-len(prefix)
+            left=meta['size']-len(prefix)
             if prefix:yield prefix
-            while remaining:
+            while left:
                 c.refresh_timeout()
-                chunk=r.read1(min(65536,remaining))
+                chunk=r.read1(min(65536,left))
                 if time.monotonic()>=deadline:raise TimeoutError('Transfer deadline exceeded')
                 if not chunk:raise IOError('Incomplete source transfer')
-                remaining-=len(chunk);yield chunk
+                if check_text:
+                    try:check_text(chunk)
+                    except ValueError as error:raise IOError(str(error))
+                left-=len(chunk)
+                if check_text:
+                    # Hold the final bytes until UTF-8 validation finishes so a truncated tail is a broken transfer.
+                    held+=chunk
+                    if len(held)>4:yield held[:-4];held=held[-4:]
+                else:yield chunk
+            if check_text:
+                try:check_text(b'',final=True)
+                except ValueError as error:raise IOError(str(error))
+                if held:yield held
         finally:c.close();release(token)
-    try:return StreamingResponse(stream(),media_type='application/octet-stream',headers={'Content-Length':str(meta['size']),'Content-Disposition':"attachment; filename*=UTF-8''"+quote(meta['name']),'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
+    try:return StreamingResponse(stream(),media_type='application/octet-stream',headers={'Content-Length':str(meta['size']),'Content-Disposition':"attachment; filename*=UTF-8''"+quote(meta['name']),'X-ShareSave-Name':quote(meta['name'],safe=''),'X-ShareSave-Mime':meta['mime'],'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
     except Exception:c.close();release(token);raise
 
 @app.middleware('http')

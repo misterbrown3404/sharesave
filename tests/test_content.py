@@ -1,6 +1,6 @@
 import unittest
 
-from content import SUPPORTED_MIMES, signature, verify_prefix
+from content import SUPPORTED_MIMES, signature, verify_prefix, text_stream_verifier
 
 
 class ContentTests(unittest.TestCase):
@@ -34,6 +34,23 @@ class ContentTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     verify_prefix(mime, body)
         self.assertIsNone(signature(b'<svg></svg>'))
+
+    def test_text_stream_verifier_handles_split_utf8_and_bad_tails(self):
+        check = text_stream_verifier(b'a' * 511 + b'\xc3')
+        check(b'\xa9')
+        check(b'', final=True)
+        with self.assertRaises(ValueError):
+            verify_prefix('text/plain', b'\xc3', final=True)
+        check = text_stream_verifier(b'ok')
+        with self.assertRaises(ValueError):
+            check(b'\x00')
+        check = text_stream_verifier(b'ok')
+        with self.assertRaises(ValueError):
+            check(b'\xff')
+        check = text_stream_verifier(b'ok')
+        check(b'\xc3')
+        with self.assertRaises(ValueError):
+            check(b'', final=True)
 
 
 if __name__ == '__main__':
