@@ -226,9 +226,14 @@ def file(data:FileInput,request:Request):
                 if time.monotonic()>=deadline:raise HTTPException(504,'Source request timed out.')
                 if not chunk:raise HTTPException(502,'Incomplete source transfer.')
                 prefix+=chunk
-            try:verify_prefix(meta['mime'],prefix,len(prefix)==meta['size'])
+            try:
+                verify_prefix(meta['mime'],prefix,len(prefix)==meta['size'])
+                check_text=text_stream_verifier(prefix,meta['mime']) if meta['mime'] in TEXT_MIMES else None
+                if check_text and meta['mime']=='application/json' and len(prefix)==meta['size']:
+                    # A JSON file fully contained in the prefix is validated before any headers are sent.
+                    check_text(b'',final=True)
+                    check_text=None
             except ValueError as error:raise HTTPException(422,str(error))
-            check_text=text_stream_verifier(prefix) if meta['mime'] in TEXT_MIMES else None
             guarded(lambda:quotas.reserve_bytes(token,peer_of(request),meta['size']))
         except TimeoutError:c.close();raise HTTPException(504,'Source request timed out.')
         except (OSError,http.client.HTTPException):

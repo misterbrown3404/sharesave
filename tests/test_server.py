@@ -198,6 +198,45 @@ class Tests(unittest.TestCase):
         con.close.assert_called()
         with server.quotas.transaction() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_invalid_json_prefix_rejected_before_headers(self):
+        con=MagicMock();r=MagicMock();r.read1.return_value=b'{"a":1,}'
+        meta={'name':'a.json','size':8,'host':'example.com','mime':'application/json'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.json'})
+        self.assertEqual(res.status_code,422)
+        self.assertIn('not valid JSON',res.json()['detail'])
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_valid_json_transfers_with_mime_header(self):
+        body=b'{"a":[1,true,null]}'
+        con=MagicMock();r=MagicMock();r.read1.return_value=body
+        meta={'name':'a.json','size':len(body),'host':'example.com','mime':'application/json'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.json'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,body)
+        self.assertEqual(res.headers['x-sharesave-mime'],'application/json')
+        con.close.assert_called()
+    def test_streamed_json_failure_aborts_and_releases(self):
+        prefix=b'{"data":"'+b'a'*502+b'"'
+        chunk=b'x}'
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'a.json','size':len(prefix)+len(chunk),'host':'example.com','mime':'application/json'}
+        with patch('server.source',return_value=(con,r,meta)):
+            with self.assertRaises(Exception):TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.json'})
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_json_split_across_prefix_transfers(self):
+        body=b'{"data":"'+b'a'*502+b'"}'
+        prefix=body[:512];chunk=body[512:]
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'a.json','size':len(body),'host':'example.com','mime':'application/json'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.json'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,body)
     def test_changed_get_metadata_rejected_before_streaming(self):
         base={'url':'https://example.com/a.txt','expected_name':'a.txt','expected_mime':'text/plain','expected_size':3}
         meta={'name':'a.txt','size':3,'host':'example.com','mime':'text/plain'}

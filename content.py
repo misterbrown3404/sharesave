@@ -1,8 +1,8 @@
 """Small, explicit file-signature gate for the direct-file relay.
 
-This checks container headers, not the safety or full structure of a document.
+This checks container headers and, for JSON, full syntax; not safety or semantics.
 """
-import codecs
+import codecs, re
 
 TEXT_MIMES = {'text/plain', 'text/csv', 'application/json'}
 ZIP_MIMES = {
@@ -31,6 +31,175 @@ _MARKER_OVERLAP = max(map(len, ACTIVE_MARKERS)) - 1
 def has_active_markup(data):
     folded = data.lower()
     return any(marker in folded for marker in ACTIVE_MARKERS)
+
+
+JSON_MAX_DEPTH = 256
+JSON_MAX_NUMBER = 1024
+JSON_NUMBER = re.compile(r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?')
+JSON_WHITESPACE = ' \t\r\n'
+JSON_HEX = '0123456789abcdefABCDEF'
+
+
+class JSONStreamVerifier:
+    """Incremental RFC 8259 syntax check with a bounded nesting depth."""
+    def __init__(self):
+        self.stack = []
+        self.mode = 'normal'
+        self.root_done = False
+        self.string_role = None
+        self.escaped = False
+        self.unicode_digits = 0
+        self.number = ''
+        self.literal = ''
+        self.literal_at = 0
+
+    def feed(self, text, final=False):
+        for char in text:
+            if self.mode == 'string':
+                self._string(char)
+            elif self.mode == 'number':
+                if char in '0123456789+-.eE':
+                    if len(self.number) >= JSON_MAX_NUMBER:
+                        raise ValueError('JSON number is too long.')
+                    self.number += char
+                else:
+                    self._end_number()
+                    self._normal(char)
+            elif self.mode == 'literal':
+                self._literal(char)
+            else:
+                self._normal(char)
+        if final:
+            if self.mode == 'number':
+                self._end_number()
+            if self.mode != 'normal' or self.stack or not self.root_done:
+                raise ValueError('JSON response is not valid JSON.')
+
+    def _push(self, kind):
+        if len(self.stack) >= JSON_MAX_DEPTH:
+            raise ValueError('JSON response is nested too deeply.')
+        self.stack.append({'kind': kind, 'phase': 'first' if kind == 'array' else 'first_key'})
+
+    def _normal(self, char):
+        if char in JSON_WHITESPACE:
+            return
+        if not self.stack:
+            if self.root_done:
+                raise ValueError('JSON response is not valid JSON.')
+            self.root_done = True
+            self._value(char)
+            return
+        frame = self.stack[-1]
+        if frame['kind'] == 'array':
+            phase = frame['phase']
+            if phase == 'first' and char == ']':
+                self.stack.pop()
+                return
+            if phase in ('first', 'value'):
+                frame['phase'] = 'comma'
+                self._value(char)
+                return
+            if char == ']':
+                self.stack.pop()
+            elif char == ',':
+                frame['phase'] = 'value'
+            else:
+                raise ValueError('JSON response is not valid JSON.')
+            return
+        phase = frame['phase']
+        if phase in ('first_key', 'key'):
+            if phase == 'first_key' and char == '}':
+                self.stack.pop()
+                return
+            if char != '"':
+                raise ValueError('JSON response is not valid JSON.')
+            self.mode = 'string'
+            self.string_role = 'key'
+            return
+        if phase == 'colon':
+            if char != ':':
+                raise ValueError('JSON response is not valid JSON.')
+            frame['phase'] = 'value'
+            return
+        if phase == 'value':
+            frame['phase'] = 'comma'
+            self._value(char)
+            return
+        if char == '}':
+            self.stack.pop()
+        elif char == ',':
+            frame['phase'] = 'key'
+        else:
+            raise ValueError('JSON response is not valid JSON.')
+
+    def _value(self, char):
+        if char == '{':
+            self._push('object')
+        elif char == '[':
+            self._push('array')
+        elif char == '"':
+            self.mode = 'string'
+            self.string_role = 'value'
+            self.escaped = False
+            self.unicode_digits = 0
+        elif char == '-' or '0' <= char <= '9':
+            self.number = char
+            self.mode = 'number'
+        elif char == 't':
+            self.literal = 'true'
+            self.literal_at = 1
+            self.mode = 'literal'
+        elif char == 'f':
+            self.literal = 'false'
+            self.literal_at = 1
+            self.mode = 'literal'
+        elif char == 'n':
+            self.literal = 'null'
+            self.literal_at = 1
+            self.mode = 'literal'
+        else:
+            raise ValueError('JSON response is not valid JSON.')
+
+    def _string(self, char):
+        if self.unicode_digits:
+            if char not in JSON_HEX:
+                raise ValueError('JSON response is not valid JSON.')
+            self.unicode_digits -= 1
+            return
+        if self.escaped:
+            if char == 'u':
+                self.unicode_digits = 4
+            elif char not in '"\\/bfnrt':
+                raise ValueError('JSON response is not valid JSON.')
+            self.escaped = False
+            return
+        if char == '\\':
+            self.escaped = True
+        elif char == '"':
+            self.mode = 'normal'
+            if self.string_role == 'key':
+                frame = self.stack[-1] if self.stack else None
+                if not frame or frame['kind'] != 'object' or frame['phase'] not in ('first_key', 'key'):
+                    raise ValueError('JSON response is not valid JSON.')
+                frame['phase'] = 'colon'
+            self.string_role = None
+        elif ord(char) < 0x20:
+            raise ValueError('JSON response is not valid JSON.')
+
+    def _literal(self, char):
+        if char != self.literal[self.literal_at]:
+            raise ValueError('JSON response is not valid JSON.')
+        self.literal_at += 1
+        if self.literal_at == len(self.literal):
+            self.mode = 'normal'
+            self.literal = ''
+            self.literal_at = 0
+
+    def _end_number(self):
+        if not JSON_NUMBER.fullmatch(self.number):
+            raise ValueError('JSON response is not valid JSON.')
+        self.number = ''
+        self.mode = 'normal'
 
 
 def signature(data):
@@ -85,11 +254,13 @@ def verify_prefix(mime, data, final=False):
     if detected not in expected:raise ValueError('File contents do not match a supported file type.')
 
 
-def text_stream_verifier(prefix):
-    """Continue UTF-8/NUL and active-markup validation after prefix checks."""
+def text_stream_verifier(prefix, mime='text/plain'):
+    """Continue UTF-8/NUL, active-markup and JSON syntax validation after prefix checks."""
     decoder = codecs.getincrementaldecoder('utf-8')()
-    decoder.decode(prefix, final=False)
+    text = decoder.decode(prefix, final=False)
     overlap = prefix[-_MARKER_OVERLAP:].lower()
+    json_check = JSONStreamVerifier() if mime == 'application/json' else None
+    if json_check:json_check.feed(text)
     def check(chunk, final=False):
         nonlocal overlap
         if b'\x00' in chunk:raise ValueError('Text response contains binary data.')
@@ -97,6 +268,9 @@ def text_stream_verifier(prefix):
             window = overlap + chunk.lower()
             if has_active_markup(window):raise ValueError('Active web content is not supported.')
             overlap = window[-_MARKER_OVERLAP:]
-        try:decoder.decode(chunk, final=final)
+        try:text = decoder.decode(chunk, final=final)
         except UnicodeDecodeError:raise ValueError('Text response is not UTF-8.')
+        if json_check:
+            try:json_check.feed(text, final=final)
+            except ValueError:raise ValueError('JSON response is not valid JSON.')
     return check

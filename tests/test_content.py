@@ -37,6 +37,38 @@ class ContentTests(unittest.TestCase):
         verify_prefix('text/plain', b'5 < 6 and x > 2; see <book>')
         self.assertIsNone(signature(b'<svg></svg>'))
 
+    def test_json_stream_verifier_accepts_valid_documents(self):
+        doc = b'{"a":[1,2.5e-3,true,false,null,{"b":"c\\u00e9"}],"empty":{}}'
+        for split in range(len(doc) + 1):
+            with self.subTest(split=split):
+                check = text_stream_verifier(b'', 'application/json')
+                check(doc[:split])
+                check(doc[split:], final=True)
+        check = text_stream_verifier(b'', 'application/json')
+        for byte in doc:
+            check(bytes([byte]))
+        check(b'', final=True)
+
+    def test_json_stream_verifier_rejects_invalid_documents(self):
+        cases = [
+            b'', b'{"a":1,}', b'[1,]', b'{"a" 1}', b'{"a":1} x', b'{a:1}',
+            b'{"a":"\x01"}', b'tru', b'01', b'{"a":1', b'"unterminated',
+            b'{"a":"\\q"}', b'[1 2]', b'{"a":1}{"b":2}', b'[1,2',
+        ]
+        for body in cases:
+            with self.subTest(body=body):
+                check = text_stream_verifier(b'', 'application/json')
+                with self.assertRaises(ValueError):
+                    check(body, final=True)
+        check = text_stream_verifier(b'', 'application/json')
+        with self.assertRaises(ValueError):
+            check(b'[' * 300 + b']' * 300, final=True)
+        check = text_stream_verifier(b'', 'application/json')
+        with self.assertRaises(ValueError):
+            check(b'1' * 1025, final=True)
+        check = text_stream_verifier(b'', 'application/json')
+        check(b'1' * 1024, final=True)
+
     def test_text_stream_verifier_handles_split_utf8_and_bad_tails(self):
         check = text_stream_verifier(b'a' * 511 + b'\xc3')
         check(b'\xa9')
