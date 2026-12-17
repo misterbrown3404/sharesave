@@ -1,0 +1,14 @@
+services:
+  sharesave:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, SETUID, SETGID, SETPCAP]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp]
+    environment:
+      SHARESAVE_TRUSTED_PROXY_IPS: ${SHARESAVE_TRUSTED_PROXY_IPS:-}
+    ports: ["127.0.0.1:${SHARESAVE_HOST_PORT:-8001}:8000"]
+    restart: unless-stopped

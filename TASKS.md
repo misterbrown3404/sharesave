@@ -1,0 +1,21 @@
+# Roadmap
+See [CONTINUATION.md](CONTINUATION.md) for priorities, completion criteria, release gates, and the next implementation item.
+- [x] Responsive landing, UI motion, direct-link inspection and transfer, history, preferences, empty/error states.
+- [x] PWA manifest, service worker, share receiver route.
+- [x] Initial per-process request rate limit, active-operation cap, transfer read deadline and response-header hardening. Verified with unit tests.
+- [x] Request-scoped deadline spanning DNS, connection, headers and body; bounded DNS resolver workers and connection watchdog. Unit tests cover DNS timeout and response deadline.
+- [x] Docker build context allowlist, private Compose port, and Linux egress smoke-test script added.
+- [x] Docker Desktop Linux/arm64 smoke test: rules loaded, app capabilities dropped, loopback/link-local/private probes blocked, public HTTPS and homepage reachable (17 December 2026).
+- [x] Container inspection and transfer of the public Python license file (13,804 bytes, 17 December 2026).
+- [ ] Independently review the firewall on the target deployment environment.
+- [x] Transactional SQLite request, concurrency, and byte quotas across workers sharing one local DB; separate-process tests and Docker real-file transfer passed.
+- [x] Explicit MIME allowlist and leading-byte signature checks before download response; spoofed/active content tests and Docker transfer passed.
+- [x] Incomplete prefix/body tests confirm errors and transfer-slot cleanup.
+- [x] ASGI client-send failure test confirms connection and quota-lease cleanup; trusted-proxy header parsing and spoofing tests pass.
+- [ ] Configure and validate an actual trusted reverse proxy, test mobile disconnects, design multi-host quotas if scaling beyond one host, complete document/content safety verification, isolate worker pools and obtain independent security review. Public deployment blocked until these gates pass.
+- [ ] Android physical-device test: install PWA, share permitted direct file URL, test auto mode.
+- [ ] iOS physical-device test: create and distribute Shortcut, verify permission prompts and file saving.
+- [x] Narrow public `mastodon.social` status media adapter using the documented public status API and deterministic fixtures; user permission required. No private statuses, other instances or platform claims.
+- [ ] Live Mastodon integration/device validation and source-specific permission review; evaluate other platforms individually before adding adapters.
+- [ ] Real async jobs, cancellation, format selection, storage expiry where required.
+- [ ] Browser extension, deployment, observability and release checks.

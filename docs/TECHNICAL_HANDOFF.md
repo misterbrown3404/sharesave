@@ -1,0 +1,98 @@
+# ShareSave technical architecture and handoff
+
+Updated 17 December 2026. This document is for the next engineer or AI agent. **ShareSave is a working private-test prototype, not approved for public deployment.** Start by reading `AGENTS.md`, `README.md`, and `TASKS.md`. The project rules there take precedence over this handoff.
+
+## Product boundary
+
+ShareSave is a web-first downloader for files the user is allowed to save. It currently handles public direct HTTPS files and attachments returned by the public API for a `mastodon.social` status. It does not bypass authentication or DRM, download private posts, inspect the clipboard automatically, save silently to Photos, or claim that a browser handoff completed a device save. Do not add a platform name to the UI until its adapter, permission basis, and live test are documented.
+
+## Stack and directory map
+
+| Path | Responsibility |
+| --- | --- |
+| `server.py` | FastAPI routes, URL validation, pinned HTTPS client, deadlines, direct-file streaming, Mastodon lookup, response headers |
+| `quotas.py` | Transactional SQLite request, active-operation, and hourly byte limits; one shared local DB per host |
+| `content.py` | Explicit MIME list, blocked filename extensions, first-512-byte format checks |
+| `identity.py` | Quota identity from socket peer, or a single proxy-overwritten `X-Forwarded-For` IP from a configured trusted peer |
+| `web/index.html`, `web/style.css`, `web/app.js` | Semantic single-page UI, forest/lime visual system, motion and reduced-motion behavior, fetch and browser handoff |
+| `web/manifest.json`, `web/sw.js` | Installable PWA shell and Android GET share target |
+| `deploy/` | Private Docker trial, startup nftables egress rules, Linux smoke test |
+| `tests/` | Unit and ASGI tests; mocked upstream fixtures unless a Docker smoke test says otherwise |
+
+There are no frontend build dependencies. Python dependencies are in `requirements.txt`. Keep this modular stack unless a source requirement justifies a change, and record that rationale.
+
+## Runtime flow
+
+```text
+Paste or Android share / iOS Shortcut open
+  -> web/app.js parses a URL (no background clipboard read)
+  -> POST /api/inspect {url} OR POST /api/mastodon {url}
+  -> user sees real file metadata or selects a returned attachment
+  -> POST /api/file {url}
+  -> upstream bytes -> browser fetch buffer -> object URL -> anchor click
+  -> UI says "Handed to browser"; browser/device decides final save
+```
+
+`/api/inspect` performs an upstream HEAD. `/api/file` performs a separate GET; source metadata can change between the calls. Both require a public HTTPS host, port 443, no credentials/redirects, global DNS answers, an allowed MIME, a known length at most 32 MiB, and identity transfer encoding. The selected IP is pinned for TLS with hostname verification. The 45-second request deadline starts before DNS; a bounded resolver thread may continue after caller timeout. GET reads and verifies up to 512 bytes **before** sending download headers, reserves the declared byte allowance, then streams the prefix and remaining bytes. A network failure after headers is a broken transfer, not a successful save. `web/app.js` checks received length and reports a failure when it can observe one.
+
+`/api/mastodon` accepts only `https://mastodon.social/@user/<numeric-id>`. It requests the fixed public status API path, requires `visibility=public`, returns up to four direct media URLs, and rejects attachments whose destination fails URL/IP validation. The user chooses one; it then uses the same direct-file flow. Other Mastodon instances and social platforms are unsupported.
+
+The UI state sequence is **inspecting → ready/choose attachment → receiving → handed to browser**, or **failed**. History is local browser metadata; it is not proof of a saved file. Settings are local. The service worker caches the shell, not API responses or downloaded files. Shared URLs are read from `/share` query parameters; optional auto-download applies only to a direct file after inspection, not to a multi-attachment social post.
+
+## Security boundaries already in code
+
+- `destination()` rejects non-HTTPS, credentials, custom ports, redirects, non-global DNS answers, and malformed hostnames. `PinnedHTTPS` connects to the validated IP with the original hostname for TLS. Docker's `deploy/egress.nft` adds a network boundary: new outbound connections are limited to public HTTPS plus Docker DNS; the process starts only after rules load and drops to UID 10001. The rules were smoke-tested on Docker Desktop Linux/arm64, not independently reviewed for a target host.
+- `quotas.py` uses SQLite `BEGIN IMMEDIATE` transactions. Limits: 12 requests per identity and 120 global per minute; 2 active per identity and 4 global; 128 MiB per identity and 1 GiB global per hour. GET reserves its declared full size before streaming. Failed/cancelled transfers consume that reservation. A 120-second lease cleans up after a dead worker. DB failure stops new operations. Default file: `/tmp/sharesave-quota.sqlite3`; override with `SHARESAVE_QUOTA_DB`. Workers must use the same **local** DB; this is not a multi-host quota service. Docker `/tmp` is ephemeral.
+- `identity.py` ignores forwarded headers by default. `SHARESAVE_TRUSTED_PROXY_IPS` accepts narrowly scoped peer IP/CIDR values. Only a matching socket peer may supply one valid `X-Forwarded-For` address. A production proxy must overwrite, never append, that header and prevent direct access to the trusted proxy network. Uvicorn proxy-header parsing is disabled. No actual reverse proxy has been deployed or validated.
+- `content.py` explicitly accepts common image/audio/video/document headers and UTF-8 text, rejects dangerous filename extensions, and compares the GET prefix with the reported MIME. ZIP-based Office types receive a ZIP container check only. This is **not** full document validation, malware scanning, archive inspection, or verification of all bytes. HEAD can show a file that later fails GET verification.
+- Server responses include no-store download caching, no-referrer, nosniff, frame denial, restrictive CSP, and permissions policy. The development server disables access logs; a future reverse proxy must also avoid logging shared URLs and query strings.
+
+## Known limitations and decisions to preserve
+
+1. Browser fetch buffers the whole file (maximum 32 MiB) before handoff. There are no real background jobs, object storage, queue, server persistence, or gallery-save verification.
+2. Upstream HEAD and known Content-Length are required. Redirects, private addresses, custom ports, unknown media MIME values, active web content, and unsupported signatures fail honestly. Do not replace these failures with mock metadata or fake progress.
+3. A separate GET may differ from HEAD in name, MIME, size, or content. The browser currently uses the inspected filename; design an explicit consistency contract before claiming stronger verification.
+4. An ASGI client-send failure test shows upstream close and lease release. Real Android/iPhone cancellation and disconnect behavior is untested.
+5. The private Docker trial binds only to localhost (default host port 8001). It is not a public deployment design. Docker smoke tests use a public Python license text file and depend on live network access.
+6. No physical Android share-target or iOS Shortcut test has been recorded. The iOS page is manual instructions, not a distributed Shortcut.
+7. No source-specific legal/terms review or live Mastodon integration result has been recorded beyond deterministic fixtures. Avoid invented coverage.
+
+## Next implementation phases
+
+### 1. Private HTTPS reverse proxy and security review
+
+Build a private test deployment with a TLS-terminating reverse proxy in front of one ShareSave container. Keep the app unreachable directly from outside that proxy. Configure the proxy to replace `X-Forwarded-For` with its observed client IP, disable URL/query logging, bound request-body size, and set sensible connection timeouts. Set `SHARESAVE_TRUSTED_PROXY_IPS` to the proxy's actual socket peer address, not a broad Docker subnet if avoidable. Keep Uvicorn `--no-proxy-headers`.
+
+**Verify:** a direct client cannot reach the app; spoofed or chained forwarding headers do not change quota identity; two distinct real clients get distinct buckets; malformed proxy headers fail closed; TLS and rate-limit behavior work through the proxy. Repeat the nftables public/private/metadata egress probes on the target Linux environment. Have someone independent review SSRF, egress rules, quota identity, credentials/logging, container capabilities, and request limits. Record the reviewed deployment configuration. Do not publish arbitrary URL fetching before sign-off.
+
+### 2. Full content and transfer policy
+
+Decide whether to keep the present 32 MiB, HEAD-required direct-file scope or introduce a narrowly justified fallback. Extend format validation beyond leading bytes only where it can be done safely and honestly: document structure for OOXML/ZIP, size and encoding consistency, unknown `application/octet-stream`, text validation throughout the stream, and a clear malware/active-content policy. Define how a changed GET differs from HEAD, including filename and size. Do not imply that a header signature proves a safe document. Keep the result type and UI copy aligned with what is actually checked.
+
+**Verify:** deterministic tests for MIME/signature mismatch, truncated and overlong upstream bodies, stalled reads, changed HEAD/GET metadata, oversized files, malicious archive cases, and cancellation. Confirm every failure releases sockets/leases and does not report a completed browser handoff. Test memory on small mobile devices before increasing size limits.
+
+### 3. Physical mobile handoff
+
+Use a private HTTPS environment. On Android, install the PWA and share a permitted direct URL from another app. Test the `url` and `text` share fields, manual versus opt-in auto mode, offline shell, interrupted transfer, browser download result, narrow layouts, large text, TalkBack, and reduced motion. Record device, OS/browser version, steps, and observed outcome. On iPhone, construct the described URL Encode → Text (`<site>/share?url=<encoded input>`) → Open URLs Shortcut, enable Share Sheet for URLs/text, and test permission prompts, malformed input, download handoff, Files/Photos behavior, VoiceOver, and reduced motion. Publish an iCloud Shortcut only after an actual tested artifact exists. Never claim silent Photos saving.
+
+### 4. Authorized source expansion
+
+First live-test the existing `mastodon.social` adapter: one/multiple attachments, removed/nonpublic statuses, remote/federated media URLs, content warnings, file size, media URL failure, and rate limits. For each new source, write a short decision record covering official API, terms/permissions, user authorization, authentication, allowed media, redirect/CDN behavior, limits, and tests. Implement only validated sources through an adapter returning actual media choices; each chosen URL must still pass the direct-file security path. Do not bypass private media, DRM, or authentication. Do not advertise a platform until its adapter has fixture and live integration evidence.
+
+### 5. Operations and optional expansion
+
+Add privacy-aware operational metrics (counts and error categories, no shared URL contents), retention rules, health checks, incident response, and release checks. Revisit a distributed quota store only if deploying across hosts. Add async jobs, cancellation endpoint, storage expiry, format selection, or a browser extension only when supported source behavior or validated user needs require them. Preserve the existing visual system and accessible status language while improving mobile polish.
+
+## How to verify the current baseline
+
+```sh
+.venv/bin/python -m unittest discover -s tests -v
+node --check web/app.js
+node --check web/sw.js
+sh -n deploy/start.sh deploy/verify-docker.sh
+./deploy/verify-docker.sh
+```
+
+The first four checks are local. The Docker script builds a temporary container on host port 18080, checks loaded firewall rules and dropped capabilities, probes denied private/public HTTPS destinations, runs real inspect/file transfer, and tears down the trial. Docker Desktop's CLI may live at `/Applications/Docker.app/Contents/Resources/bin/docker` when `docker` is absent from `PATH`; the script detects it. A local app can be started with `.venv/bin/uvicorn server:app --host 127.0.0.1 --port 8000 --no-access-log --no-proxy-headers` and opened at `http://127.0.0.1:8000`.
+
+After **each** implementation phase, run relevant tests, manually check the affected permitted-source flow, update `README.md` and `TASKS.md`, and record unverified limits. Keep public deployment blocked until the README security gates and independent review are complete.

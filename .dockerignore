@@ -1,0 +1,14 @@
+# Only application runtime inputs enter the Docker build context.
+*
+!server.py
+!quotas.py
+!content.py
+!identity.py
+!requirements.txt
+!web/
+!web/**
+!deploy/
+!deploy/Dockerfile
+!deploy/start.sh
+!deploy/egress.nft
+!deploy/check_egress.py

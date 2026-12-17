@@ -1,0 +1,31 @@
+import unittest
+from unittest.mock import MagicMock
+from fastapi import HTTPException
+from identity import client_key, trusted_networks
+
+
+class IdentityTests(unittest.TestCase):
+    def request(self, peer, values):
+        request=MagicMock()
+        request.client.host=peer
+        request.headers.getlist.return_value=values
+        return request
+
+    def test_untrusted_forwarding_header_is_ignored(self):
+        request=self.request('198.51.100.8',['8.8.8.8'])
+        self.assertEqual(client_key(request,trusted_networks('127.0.0.1')), '198.51.100.8')
+        request.headers.getlist.assert_not_called()
+
+    def test_trusted_proxy_requires_one_valid_address(self):
+        networks=trusted_networks('127.0.0.1, 10.0.0.0/8')
+        self.assertEqual(client_key(self.request('127.0.0.1',['2001:db8::1']),networks),'2001:db8::1')
+        for values in [[],['8.8.8.8','9.9.9.9'],['8.8.8.8, 9.9.9.9'],['not-an-ip'],['0.0.0.0']]:
+            with self.subTest(values=values):
+                with self.assertRaises(HTTPException):
+                    client_key(self.request('127.0.0.1',values),networks)
+
+    def test_invalid_proxy_configuration_fails_startup(self):
+        with self.assertRaises(ValueError):trusted_networks('not-an-address')
+
+
+if __name__=='__main__':unittest.main()

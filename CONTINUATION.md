@@ -1,0 +1,54 @@
+# ShareSave continuation plan
+
+Updated 17 December 2026. This is the working plan for the existing FastAPI and plain JavaScript app. Read `AGENTS.md`, `README.md`, and `TASKS.md` before implementing a phase. Keep the forest/lime visual system, mobile layout, accessible controls, purposeful motion, and reduced-motion behavior.
+
+## Current baseline
+
+- Real direct public HTTPS file inspection and transfer, up to 32 MiB, with no server file persistence.
+- Public `mastodon.social` status attachment selection through its public API. The selected attachment goes through direct-file inspection and transfer.
+- PWA shell and Android share-target route, plus manual iOS Shortcut setup instructions. Neither device path has been verified on physical hardware.
+- Clear inspecting, receiving, handed-to-browser, and failed states. Browser save completion and Photos/gallery placement are **not** verified.
+- Initial per-process limits exist; the app is **not cleared for public deployment**.
+
+## Priority 1 — Make the engine safe and dependable
+
+1. **Finish production network controls.** Run the fetcher in an isolated worker or network namespace with an egress policy that blocks private, loopback, link-local, metadata, and other internal destinations. Apply the policy to DNS and every connection. Add full wall-clock deadlines covering resolution, connection, headers, and body. Verify redirect rejection and DNS rebinding defenses with tests.
+2. **Add shared abuse limits.** Enforce per-client and global request, concurrent transfer, and byte quotas across all workers. Configure trusted proxy/client identity explicitly. Keep shared URLs and credentials out of access logs. Return useful retry errors.
+3. **Verify file content.** Check file signatures and actual streamed bytes against allowed media/document types; reject active content and mismatches. Define a clear policy for unknown content types, oversized files, missing `HEAD`, and content that changes between inspection and transfer.
+4. **Harden transfer lifecycle.** Test cancellation, disconnect cleanup, incomplete bodies, upstream stalls, and memory usage on mobile. Keep truthful progress based on received bytes. Add async jobs or object storage only if a real supported source requires them.
+5. **Independent security review.** Review SSRF, resource exhaustion, content handling, privacy, deployment configuration, and abuse controls before any public URL-fetching deployment.
+
+**Done when:** security tests cover each boundary, limits work across workers, failure responses are accurate, and a reviewer signs off on the public deployment configuration.
+
+## Priority 2 — Validate device handoff
+
+1. **Android PWA:** on a physical Android device over HTTPS, install the app, share a permitted direct file from another app, and verify the shared text/URL reaches ShareSave. Test manual and opt-in auto-download, offline shell behavior, cancellation, and browser save handoff. Record browser/OS versions and results.
+2. **iOS Shortcut:** create a Shortcut that accepts URLs/text from the share sheet, URL-encodes the input, and opens ShareSave's `/share?url=` link. On a physical iPhone, verify permission prompts, malformed input behavior, and the browser's actual save destination. Publish an iCloud Shortcut only after review and device verification.
+3. **Polish the mobile journey:** test at narrow widths with keyboard open, large text, VoiceOver/TalkBack, reduced motion, slow networks, and interrupted transfers. Keep loading animation tied to real states.
+
+**Done when:** device test notes and reproducible setup steps exist; UI copy claims only outcomes observed on those devices.
+
+## Priority 3 — Expand authorized sources carefully
+
+1. Live-test the current `mastodon.social` adapter with public statuses containing one and multiple attachments, missing media, unavailable statuses, and media URLs that fail inspection. Document instance and federation limits.
+2. Evaluate each proposed source separately: official API, terms, permissions, allowed media, authentication, rate limits, output URL behavior, and fixture/live test strategy. Build an adapter only when those conditions support authorized downloads.
+3. Keep private/authenticated media, DRM, and bypass techniques out of scope. Do not advertise a platform before its adapter works and has been tested.
+
+**Done when:** each supported source has a written permission/technical decision, deterministic tests, and live integration evidence. Unsupported links receive honest errors.
+
+## Priority 4 — Release operations and later features
+
+1. Add structured operational metrics and privacy-aware error reporting; set retention and log-redaction rules.
+2. Deploy a private HTTPS test environment, run the full security and device gates, then plan public release.
+3. Consider background jobs, format selection, storage expiry, and a browser extension only against validated user needs and source requirements. Avoid adding a queue or object storage by default.
+
+## Routine checks after each implementation phase
+
+- Run `.venv/bin/python -m unittest discover -s tests -v`.
+- Run `node --check web/app.js` and `node --check web/sw.js` when JavaScript changes.
+- Test the affected flow manually with a permitted source, and document any step that cannot be verified locally.
+- Update `TASKS.md` and `README.md` when support, limits, or setup instructions change.
+
+## Immediate next work item
+
+The Docker Desktop smoke test passed on Linux/arm64: rules loaded, the app dropped capabilities, private probes were blocked, public HTTPS worked, the homepage returned HTTP 200, and `/api/inspect` plus `/api/file` transferred the public Python license file (13,804 bytes). Request, active-operation, and byte quotas now share a transactional SQLite file across workers on one host. Common leading-byte signatures are checked before a download response; full document safety is still open. Incomplete transfer and ASGI client-send failure tests cover connection and slot cleanup. Trusted proxy identity parsing is implemented, but an actual proxy has not been configured or validated. Next, test mobile disconnects, validate a reverse proxy on a private HTTPS environment, and independently review the egress policy. Public deployment remains blocked until all Priority 1 gates are complete.

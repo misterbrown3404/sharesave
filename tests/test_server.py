@@ -1,0 +1,135 @@
+import unittest, time, tempfile, sqlite3, asyncio, json
+from unittest.mock import patch,MagicMock
+from fastapi.testclient import TestClient
+from fastapi import HTTPException
+import server
+from quotas import SharedQuota, CLIENT_REQUESTS, GLOBAL_ACTIVE
+class Tests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir=tempfile.TemporaryDirectory()
+        self.previous_quotas=server.quotas
+        server.quotas=SharedQuota(self.tempdir.name+'/quotas.sqlite3')
+    def tearDown(self):
+        server.quotas=self.previous_quotas
+        self.tempdir.cleanup()
+    def test_private_and_invalid(self):
+        for u in ['http://example.com/a','https://user:pw@example.com/a','https://example.com:444/a','https://localhost/a']:
+            with self.assertRaises(HTTPException):server.destination(u)
+        with patch('server.socket.getaddrinfo',return_value=[(2,1,6,'',('127.0.0.1',443))]):
+            with self.assertRaises(HTTPException):server.destination('https://example.com/a')
+    def test_public_pin(self):
+        with patch('server.socket.getaddrinfo',return_value=[(2,1,6,'',('93.184.216.34',443))]):
+            self.assertEqual(server.destination('https://example.com/a%20b?q=1'),('example.com','93.184.216.34','/a%20b?q=1'))
+    def test_shell_and_share(self):
+        c=TestClient(server.app);self.assertEqual(c.get('/').status_code,200);self.assertIn('ShareSave',c.get('/share?url=https://example.com/a').text);self.assertEqual(c.get('/manifest.json').json()['share_target']['action'],'/share')
+    def test_transfer(self):
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[b'abc'];meta={'name':'a.txt','size':3,'host':'example.com','mime':'text/plain'}
+        with patch('server.source',return_value=(con,r,meta)):
+            c=TestClient(server.app);self.assertEqual(c.post('/api/inspect',json={'url':'https://example.com/a.txt'}).json(),meta);res=c.post('/api/file',json={'url':'https://example.com/a.txt'});self.assertEqual(res.content,b'abc');self.assertEqual(res.headers['content-length'],'3')
+    def test_mismatched_content_fails_before_streaming(self):
+        con=MagicMock();r=MagicMock();r.read1.return_value=b'<html>'
+        meta={'name':'image.png','size':6,'host':'example.com','mime':'image/png'}
+        with patch('server.source',return_value=(con,r,meta)):
+            response=TestClient(server.app).post('/api/file',json={'url':'https://example.com/image.png'})
+        self.assertEqual(response.status_code,422)
+        self.assertIn('contents',response.json()['detail'])
+        con.close.assert_called()
+    def test_incomplete_prefix_fails_before_streaming(self):
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[b'ab',b'']
+        meta={'name':'a.txt','size':5,'host':'example.com','mime':'text/plain'}
+        with patch('server.source',return_value=(con,r,meta)):
+            response=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.txt'})
+        self.assertEqual(response.status_code,502)
+        con.close.assert_called()
+    def test_incomplete_body_releases_transfer_slot(self):
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[b'a'*512,b'']
+        meta={'name':'a.txt','size':514,'host':'example.com','mime':'text/plain'}
+        with patch('server.source',return_value=(con,r,meta)):
+            with self.assertRaises(Exception):
+                TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.txt'})
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_client_disconnect_releases_transfer_slot(self):
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[b'a'*512,b'b'*512]
+        meta={'name':'a.txt','size':1024,'host':'example.com','mime':'text/plain'}
+        body=json.dumps({'url':'https://example.com/a.txt'}).encode()
+        scope={'type':'http','asgi':{'version':'3.0','spec_version':'2.4'},'http_version':'1.1',
+               'method':'POST','scheme':'http','path':'/api/file','raw_path':b'/api/file',
+               'query_string':b'','root_path':'','headers':[(b'content-type',b'application/json')],
+               'client':('203.0.113.5',1234),'server':('testserver',80)}
+        async def run_request():
+            sent=False
+            async def receive():
+                nonlocal sent
+                if not sent:
+                    sent=True
+                    return {'type':'http.request','body':body,'more_body':False}
+                await asyncio.sleep(10)
+            async def send(message):
+                if message['type']=='http.response.body' and message.get('body'):
+                    raise OSError('client disconnected')
+            await asyncio.wait_for(server.app(scope,receive,send),timeout=2)
+        with patch('server.source',return_value=(con,r,meta)):
+            with self.assertRaises(Exception):asyncio.run(run_request())
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_page_rejected(self):
+        con=MagicMock();r=con.getresponse.return_value;r.status=200;r.getheader.side_effect=lambda k,*args: {'Content-Type':'text/html'}.get(k,args[0] if args else None)
+        with patch('server.destination',return_value=('example.com','93.184.216.34','/')),patch('server.PinnedHTTPS',return_value=con):
+            with self.assertRaises(HTTPException):server.source('https://example.com/','HEAD')
+    def test_active_filename_rejected(self):
+        con=MagicMock();r=con.getresponse.return_value;r.status=200
+        r.getheader.side_effect=lambda key,*args:{'Content-Type':'text/plain','Content-Length':'4'}.get(key,args[0] if args else None)
+        with patch('server.destination',return_value=('example.com','93.184.216.34','/file.html')),patch('server.PinnedHTTPS',return_value=con):
+            with self.assertRaises(HTTPException) as ctx:server.source('https://example.com/file.html','HEAD')
+        self.assertEqual(ctx.exception.status_code,422)
+    def test_quota_and_capacity(self):
+        request=MagicMock();request.client.host='test-client'
+        for _ in range(CLIENT_REQUESTS):server.release(server.acquire(request))
+        with self.assertRaises(HTTPException) as ctx:server.acquire(request)
+        self.assertEqual(ctx.exception.status_code,429)
+        tokens=[]
+        for index in range(GLOBAL_ACTIVE):
+            request.client.host=f'client-{index}'
+            tokens.append(server.acquire(request))
+        try:
+            request.client.host='extra-client'
+            with self.assertRaises(HTTPException) as ctx:server.acquire(request)
+            self.assertEqual(ctx.exception.status_code,503)
+        finally:
+            for token in tokens:server.release(token)
+    def test_quota_store_failure_fails_closed(self):
+        request=MagicMock();request.client.host='test-client'
+        with patch.object(server.quotas,'acquire',side_effect=sqlite3.OperationalError('unavailable')):
+            with self.assertRaises(HTTPException) as ctx:server.acquire(request)
+        self.assertEqual(ctx.exception.status_code,503)
+        self.assertEqual(ctx.exception.detail,'Download quota store is unavailable.')
+    def test_mastodon_adapter_public_only(self):
+        con=MagicMock();response=con.getresponse.return_value;response.status=200
+        response.getheader.return_value='application/json'
+        response.read.return_value=b'{"visibility":"public","media_attachments":[{"url":"https://files.example.org/a.jpg","type":"image","description":"Photo"}]}'
+        with patch('server.destination',return_value=('mastodon.social','93.184.216.34','/')),patch('server.PinnedHTTPS',return_value=con):
+            result=server.mastodon_attachments('https://mastodon.social/@someone/123')
+        self.assertEqual(result['options'][0]['url'],'https://files.example.org/a.jpg')
+        response.read.return_value=b'{"visibility":"private","media_attachments":[]}'
+        with patch('server.destination',return_value=('mastodon.social','93.184.216.34','/')),patch('server.PinnedHTTPS',return_value=con):
+            with self.assertRaises(HTTPException):server.mastodon_attachments('https://mastodon.social/@someone/123')
+        with self.assertRaises(HTTPException):server.mastodon_id('https://other.example/@someone/123')
+    def test_dns_deadline_is_bounded(self):
+        def slow_dns(*args,**kwargs):
+            time.sleep(.06)
+            return [(2,1,6,'',('93.184.216.34',443))]
+        with patch('server.socket.getaddrinfo',side_effect=slow_dns):
+            with self.assertRaises(TimeoutError):server.destination('https://example.com/a',time.monotonic()+.01)
+        time.sleep(.07)  # Let the bounded resolver worker release its slot.
+    def test_source_deadline_and_redirect(self):
+        con=MagicMock();response=con.getresponse.return_value;response.status=302
+        with patch('server.destination',return_value=('example.com','93.184.216.34','/a')),patch('server.PinnedHTTPS',return_value=con):
+            with self.assertRaises(HTTPException) as ctx:server.source('https://example.com/a','HEAD')
+            self.assertEqual(ctx.exception.status_code,422)
+            response.status=200
+            with self.assertRaises(HTTPException) as ctx:server.source('https://example.com/a','HEAD',time.monotonic()-1)
+            self.assertEqual(ctx.exception.status_code,504)
+if __name__=='__main__':unittest.main()
