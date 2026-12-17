@@ -237,6 +237,46 @@ class Tests(unittest.TestCase):
             res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.json'})
         self.assertEqual(res.status_code,200)
         self.assertEqual(res.content,body)
+    def test_invalid_csv_prefix_rejected_before_headers(self):
+        con=MagicMock();r=MagicMock();r.read1.return_value=b'a,b\n1\n'
+        meta={'name':'a.csv','size':6,'host':'example.com','mime':'text/csv'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.csv'})
+        self.assertEqual(res.status_code,422)
+        self.assertIn('different numbers of fields',res.json()['detail'])
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_valid_csv_transfers_with_mime_header(self):
+        body=b'name,note\r\nAda,"hello, world"\r\nGrace,"line 1\nline 2"\r\n'
+        con=MagicMock();r=MagicMock();r.read1.return_value=body
+        meta={'name':'a.csv','size':len(body),'host':'example.com','mime':'text/csv'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.csv'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,body)
+        self.assertEqual(res.headers['x-sharesave-mime'],'text/csv')
+        con.close.assert_called()
+    def test_streamed_csv_failure_aborts_and_releases(self):
+        prefix=b'a,b\n'+b'1,2\n'*126+b'3,45'
+        chunk=b'\n5\n'
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'a.csv','size':len(prefix)+len(chunk),'host':'example.com','mime':'text/csv'}
+        with patch('server.source',return_value=(con,r,meta)):
+            with self.assertRaises(Exception):TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.csv'})
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_csv_split_across_prefix_transfers(self):
+        body=b'a,b\n'+b'1,2\n'*126+b'3,45\n'
+        prefix=body[:512];chunk=body[512:]
+        self.assertEqual(len(prefix),512)
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'a.csv','size':len(body),'host':'example.com','mime':'text/csv'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.csv'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,body)
     def test_changed_get_metadata_rejected_before_streaming(self):
         base={'url':'https://example.com/a.txt','expected_name':'a.txt','expected_mime':'text/plain','expected_size':3}
         meta={'name':'a.txt','size':3,'host':'example.com','mime':'text/plain'}

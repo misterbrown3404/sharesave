@@ -69,6 +69,46 @@ class ContentTests(unittest.TestCase):
         check = text_stream_verifier(b'', 'application/json')
         check(b'1' * 1024, final=True)
 
+    def test_csv_stream_verifier_accepts_valid_documents(self):
+        cases = [
+            b'', b'name,note\nAda,"hello, world"\nGrace,"line 1\nline 2"\n',
+            b'a,b\r\n1,2\r\n', b'a,b\r\n"x\ry",z\r\n', b'"a""b",c\n"",d\n',
+            b'a,b,\n1,2,\n', b'a\n\nb\n', b'\xef\xbb\xbfa,b\n1,2\n',
+            b'a,b\n"x\ny",z\n', b'"a"',
+        ]
+        for body in cases:
+            with self.subTest(body=body):
+                for split in range(len(body) + 1):
+                    check = text_stream_verifier(b'', 'text/csv')
+                    check(body[:split])
+                    check(body[split:], final=True)
+        check = text_stream_verifier(b'', 'text/csv')
+        for byte in b'a,b\r\n1,2\n':
+            check(bytes([byte]))
+        check(b'', final=True)
+
+    def test_csv_stream_verifier_rejects_malformed_documents(self):
+        cases = [
+            (b'a,b\n1\n', 'different numbers of fields'),
+            (b'a,b\n1,2,3\n', 'different numbers of fields'),
+            (b'"a"b,c\n', 'after a closing quote'),
+            (b'"a" ,b\n', 'after a closing quote'),
+            (b'a"b,c\n', 'stray quote'),
+            (b'"abc', 'unterminated'),
+            (b'"a""', 'unterminated'),
+            (b'a,b\r1,2\n', 'bare carriage return'),
+            (b'a,b\r', 'without a line feed'),
+        ]
+        for body, message in cases:
+            with self.subTest(body=body):
+                with self.assertRaisesRegex(ValueError, message):
+                    text_stream_verifier(b'', 'text/csv')(body, final=True)
+        check = text_stream_verifier(b'a,b\n1', 'text/csv')
+        with self.assertRaisesRegex(ValueError, 'different numbers of fields'):
+            check(b',3,4\n', final=True)
+        with self.assertRaisesRegex(ValueError, 'after a closing quote'):
+            text_stream_verifier(b'a,b\n"x"y', 'text/csv')
+
     def test_text_stream_verifier_handles_split_utf8_and_bad_tails(self):
         check = text_stream_verifier(b'a' * 511 + b'\xc3')
         check(b'\xa9')

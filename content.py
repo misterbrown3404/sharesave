@@ -1,6 +1,6 @@
 """Small, explicit file-signature gate for the direct-file relay.
 
-This checks container headers and, for JSON, full syntax; not safety or semantics.
+This checks container headers, JSON syntax and CSV structure; not safety or semantics.
 """
 import codecs, re
 
@@ -202,6 +202,106 @@ class JSONStreamVerifier:
         self.mode = 'normal'
 
 
+class CSVStreamVerifier:
+    """Incremental RFC 4180-style CSV structure check with consistent field counts.
+
+    Accepts comma delimiters, LF/CRLF record endings (bare CR rejected), double-quote
+    quoted fields (including commas, CR/LF and newlines inside quotes), and an
+    optional UTF-8 BOM at the very start of the stream.
+    """
+    def __init__(self):
+        self.in_quotes = False
+        self.quote_pending = False
+        self.after_quote = False
+        self.require_lf = False
+        self.at_field_start = True
+        self.since_newline = False
+        self.at_start = True
+        self.commas = 0
+        self.expected_fields = None
+
+    def feed(self, text, final=False):
+        if self.at_start and text:
+            if text[0] == '\ufeff':
+                text = text[1:]
+            self.at_start = False
+        for char in text:
+            self._char(char)
+        if final:
+            if self.quote_pending:
+                self.quote_pending = False
+                self.in_quotes = False
+                self.after_quote = True
+            if self.in_quotes:
+                raise ValueError('CSV response has an unterminated quoted field.')
+            if self.require_lf:
+                raise ValueError('CSV response ends with a carriage return without a line feed.')
+            if self.since_newline:
+                self._end_record()
+
+    def _char(self, char):
+        if self.require_lf:
+            if char != '\n':
+                raise ValueError('CSV response has a bare carriage return.')
+            self.require_lf = False
+            return
+        if self.quote_pending:
+            self.quote_pending = False
+            if char == '"':
+                return
+            self.in_quotes = False
+            self.after_quote = True
+        if self.in_quotes:
+            if char == '"':
+                self.quote_pending = True
+            return
+        if self.after_quote:
+            if char == ',':
+                self.after_quote = False
+                self._comma()
+            elif char == '\n':
+                self.after_quote = False
+                self._end_record()
+            elif char == '\r':
+                self.after_quote = False
+                self._end_record()
+                self.require_lf = True
+            else:
+                raise ValueError('CSV response has characters after a closing quote.')
+            return
+        if char == '"':
+            if not self.at_field_start:
+                raise ValueError('CSV response has a stray quote in an unquoted field.')
+            self.in_quotes = True
+            self.at_field_start = False
+            self.since_newline = True
+        elif char == ',':
+            self._comma()
+        elif char == '\n':
+            self._end_record()
+        elif char == '\r':
+            self._end_record()
+            self.require_lf = True
+        else:
+            self.at_field_start = False
+            self.since_newline = True
+
+    def _comma(self):
+        self.commas += 1
+        self.at_field_start = True
+        self.since_newline = True
+
+    def _end_record(self):
+        fields = self.commas + 1
+        if self.expected_fields is None:
+            self.expected_fields = fields
+        elif fields != self.expected_fields:
+            raise ValueError('CSV response has rows with different numbers of fields.')
+        self.commas = 0
+        self.at_field_start = True
+        self.since_newline = False
+
+
 def signature(data):
     if data.startswith(b'\xff\xd8\xff'):return 'jpeg'
     if data.startswith(b'\x89PNG\r\n\x1a\n'):return 'png'
@@ -255,12 +355,14 @@ def verify_prefix(mime, data, final=False):
 
 
 def text_stream_verifier(prefix, mime='text/plain'):
-    """Continue UTF-8/NUL, active-markup and JSON syntax validation after prefix checks."""
+    """Continue UTF-8/NUL, active-markup, JSON and CSV structure validation."""
     decoder = codecs.getincrementaldecoder('utf-8')()
     text = decoder.decode(prefix, final=False)
     overlap = prefix[-_MARKER_OVERLAP:].lower()
     json_check = JSONStreamVerifier() if mime == 'application/json' else None
+    csv_check = CSVStreamVerifier() if mime == 'text/csv' else None
     if json_check:json_check.feed(text)
+    elif csv_check:csv_check.feed(text)
     def check(chunk, final=False):
         nonlocal overlap
         if b'\x00' in chunk:raise ValueError('Text response contains binary data.')
@@ -273,4 +375,5 @@ def text_stream_verifier(prefix, mime='text/plain'):
         if json_check:
             try:json_check.feed(text, final=final)
             except ValueError:raise ValueError('JSON response is not valid JSON.')
+        elif csv_check:csv_check.feed(text, final=final)
     return check
