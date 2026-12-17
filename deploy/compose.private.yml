@@ -1,3 +1,9 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "1m"
+    max-file: "1"
+
 services:
   sharesave:
     build:
@@ -8,6 +14,16 @@ services:
     security_opt: [no-new-privileges:true]
     read_only: true
     tmpfs: [/tmp]
+    cpus: 1.0
+    mem_limit: 256m
+    pids_limit: 128
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; rows=[line.split() for line in open('/proc/net/tcp').read().splitlines()[1:]]; sys.exit(0 if any(row[1].endswith(':1F40') and row[3]=='0A' for row in rows) else 1)"]
+      interval: 5s
+      timeout: 2s
+      retries: 3
+      start_period: 5s
     environment:
       # Static backend address of the Caddy proxy; never a broad subnet.
       SHARESAVE_TRUSTED_PROXY_IPS: "172.28.0.3"
@@ -16,13 +32,25 @@ services:
         ipv4_address: 172.28.0.2
     restart: unless-stopped
   proxy:
-    image: caddy:2.11-alpine
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.proxy
     cap_drop: [ALL]
+    cap_add: [CHOWN, NET_ADMIN, SETUID, SETGID, SETPCAP]
     security_opt: [no-new-privileges:true]
     read_only: true
     tmpfs: [/config, /tmp]
+    cpus: 0.5
+    mem_limit: 128m
+    pids_limit: 64
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "grep -Eq ':20FB [0-9A-F]+:0000 0A ' /proc/net/tcp /proc/net/tcp6"]
+      interval: 5s
+      timeout: 2s
+      retries: 3
+      start_period: 5s
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
     networks:
       backend:
@@ -30,16 +58,22 @@ services:
         aliases: [sharesave.test]
     ports:
       - "127.0.0.1:${SHARESAVE_HTTPS_PORT:-18443}:8443"
-    depends_on: [sharesave]
+    depends_on:
+      sharesave:
+        condition: service_healthy
     restart: unless-stopped
   probe-a:
     image: python:3.12-slim
     profiles: [probes]
+    user: "10002:10002"
     entrypoint: [python, /probe_client.py]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     read_only: true
     tmpfs: [/tmp]
+    mem_limit: 64m
+    pids_limit: 32
+    logging: *default-logging
     volumes:
       - ./probe_client.py:/probe_client.py:ro
       - caddy_data:/caddy-data:ro
@@ -49,11 +83,15 @@ services:
   probe-b:
     image: python:3.12-slim
     profiles: [probes]
+    user: "10002:10002"
     entrypoint: [python, /probe_client.py]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     read_only: true
     tmpfs: [/tmp]
+    mem_limit: 64m
+    pids_limit: 32
+    logging: *default-logging
     volumes:
       - ./probe_client.py:/probe_client.py:ro
       - caddy_data:/caddy-data:ro
@@ -63,11 +101,15 @@ services:
   probe-c:
     image: python:3.12-slim
     profiles: [probes]
+    user: "10002:10002"
     entrypoint: [python, /probe_client.py]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     read_only: true
     tmpfs: [/tmp]
+    mem_limit: 64m
+    pids_limit: 32
+    logging: *default-logging
     volumes:
       - ./probe_client.py:/probe_client.py:ro
     networks:

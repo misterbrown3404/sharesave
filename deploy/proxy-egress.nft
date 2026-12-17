@@ -1,0 +1,11 @@
+table inet sharesave_proxy {
+  chain output {
+    type filter hook output priority 0; policy drop;
+    ct state established,related accept
+    # Docker's embedded DNS resolver lives on loopback in this namespace.
+    ip daddr 127.0.0.11 accept
+    ip6 daddr ::1 drop
+    # The proxy only dials the app container on the backend network.
+    ip daddr 172.28.0.2 tcp dport 8000 accept
+  }
+}

@@ -9,6 +9,10 @@
 !web/**
 !deploy/
 !deploy/Dockerfile
+!deploy/Dockerfile.proxy
 !deploy/start.sh
 !deploy/egress.nft
 !deploy/check_egress.py
+!deploy/Caddyfile
+!deploy/proxy-egress.nft
+!deploy/proxy-start.sh

@@ -33,7 +33,7 @@ trap cleanup EXIT HUP INT TERM
 dc up -d --build
 
 attempt=0
-until dc exec -T proxy cat /data/caddy/pki/authorities/local/root.crt > "$CA" 2>/dev/null && [ -s "$CA" ]; do
+until dc exec -T -u 10002:10002 proxy cat /data/caddy/pki/authorities/local/root.crt > "$CA" 2>/dev/null && [ -s "$CA" ]; do
   attempt=$((attempt + 1))
   if [ "$attempt" -ge 40 ]; then
     echo "Proxy internal CA did not appear." >&2
@@ -62,6 +62,54 @@ if ! dc exec -T sharesave nft list chain inet sharesave output; then
   exit 1
 fi
 dc exec -T -u 10001:10001 sharesave python /app/deploy/check_egress.py
+
+# The TLS proxy runs unprivileged under its own egress firewall.
+if ! dc exec -T proxy nft list chain inet sharesave_proxy output | grep -q 'policy drop'; then
+  echo "Proxy egress firewall is not loaded." >&2
+  exit 1
+fi
+if ! dc exec -T proxy sh -c 'awk "/^Uid:/ { exit (\$2 == 10002 ? 0 : 1) }" /proc/1/status'; then
+  echo "Proxy process is not running as its unprivileged UID." >&2
+  exit 1
+fi
+if ! dc exec -T proxy sh -c 'awk "/^CapEff:/ { exit (\$2 == \"0000000000000000\" ? 0 : 1) }" /proc/1/status'; then
+  echo "Proxy process retains effective capabilities." >&2
+  exit 1
+fi
+if dc exec -T proxy sh -c 'wget -T 2 -q -O /dev/null http://1.1.1.1/ 2>/dev/null'; then
+  echo "Proxy external egress was allowed." >&2
+  exit 1
+fi
+echo 'Proxy egress firewall loaded; proxy unprivileged; external egress blocked.'
+
+# Compose healthchecks and container resource/log limits.
+for service in sharesave proxy; do
+  container=$(dc ps -q "$service")
+  attempt=0
+  until [ "$(docker_trial inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container")" = healthy ]; do
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 30 ]; then
+      echo "Service $service did not become healthy." >&2
+      dc logs --no-color "$service" >&2 || true
+      exit 1
+    fi
+    sleep 1
+  done
+done
+check_limits() {
+  container=$(dc ps -q "$1")
+  [ "$(docker_trial inspect --format '{{.HostConfig.Memory}}' "$container")" = "$2" ] &&
+    [ "$(docker_trial inspect --format '{{.HostConfig.NanoCpus}}' "$container")" = "$3" ] &&
+    [ "$(docker_trial inspect --format '{{.HostConfig.PidsLimit}}' "$container")" = "$4" ] &&
+    [ "$(docker_trial inspect --format '{{.HostConfig.LogConfig.Type}}' "$container")" = json-file ] &&
+    [ "$(docker_trial inspect --format '{{index .HostConfig.LogConfig.Config "max-size"}}' "$container")" = 1m ] &&
+    [ "$(docker_trial inspect --format '{{index .HostConfig.LogConfig.Config "max-file"}}' "$container")" = 1 ]
+}
+if ! check_limits sharesave 268435456 1000000000 128 || ! check_limits proxy 134217728 500000000 64; then
+  echo "Container resource or log limits are not configured as expected." >&2
+  exit 1
+fi
+echo 'Both services healthy; CPU, memory, PID and log-size limits verified.'
 
 # The app is not published; only the proxy is bound to localhost.
 if docker_trial port "$(dc ps -q sharesave)" 8000/tcp >/dev/null 2>&1; then

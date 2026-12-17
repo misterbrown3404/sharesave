@@ -1,0 +1,7 @@
+FROM caddy:2.11-alpine
+RUN apk add --no-cache nftables util-linux
+COPY deploy/Caddyfile /etc/caddy/Caddyfile
+COPY deploy/proxy-egress.nft deploy/proxy-start.sh /app/deploy/
+RUN chmod 755 /app/deploy/proxy-start.sh
+ENV HOME=/data
+ENTRYPOINT ["/app/deploy/proxy-start.sh"]
