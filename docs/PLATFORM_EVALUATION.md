@@ -26,7 +26,7 @@ include FFmpeg, so its HLS/remux behavior is recorded separately below.
 | X / Twitter | `/<user>/status/<id>`, `/i/web/status/<id>`; `t.co` short links resolve by HTTPS redirect first | Public post video the user may save | Two public video posts extracted (3 and 6 choices, 15 s and 30 s): best progressive MP4s were 728×720 (~4.0 MB) and 1280×720 (~7.8 MB); one post failed → `extraction_failed`. | Progressive `http-288` from the first post downloaded as 196,863 bytes `video/mp4` and passed file validation. | Best-effort public video extraction. Text/image-only posts can still return no downloadable formats. HLS audio choices were listed but not live-download tested. |
 | Reddit | `/r/<sub>/comments/<id>/<slug>/`, `/comments/<id>/`, `old.reddit.com/...`; `redd.it` short links resolve first | Public post; no login | All three probed comment URLs failed: “Account authentication is required” → `auth_required` (HTTP 422). | None offered. | Not supported. No account/cookie integration. |
 | Pinterest | `/pin/<id>/`; `pin.it` short links resolve by HTTPS redirect first | Public video pin the user may save | Two public video pins extracted 6 choices each (e.g. 57 s origami pin; selected direct `V_720P` 1080×1920 MP4). Smaller HLS video variants were omitted because FFmpeg was absent. | Direct `V_720P` downloaded as 18,403,864 bytes `video/mp4` and passed file validation. The smaller HLS variant without FFmpeg downloaded 3,582,152 bytes but failed MP4 content validation (`invalid_media`), so HLS video formats are now offered only when FFmpeg is present. | Best-effort public video pin extraction through yt-dlp when a direct MP4 is returned; image pins are not treated as video and no silent gallery save exists. |
-| Mastodon | Only `https://mastodon.social/@user/<numeric-id>` public status links | Public status with media attachments | Existing adapter uses the documented public status API; not live re-probed here. | Attachments are downloaded via the direct-file path after the user chooses one. | Supported for public `mastodon.social` statuses only; other instances remain unsupported. Live integration/device validation still pending. |
+| Mastodon | Only `https://mastodon.social/@user/<numeric-id>` public status links | Public status with media attachments | Live-checked 18 December 2026 against public `mastodon.social` statuses: a single-image status returned 200 with one option, a three-image status returned 200 with three options, and no-media/nonexistent-status requests returned structured 422; `/api/resolve` returned `choices`. | One 844,137-byte `image/png` attachment was inspected and downloaded with matching name/MIME; a 36,323,510-byte video attachment listed by the adapter was rejected by inspection with HTTP 413 (over 32 MiB). | Supported for public `mastodon.social` statuses only; other instances remain unsupported. Device/UI validation still pending. |
 
 ## Railway deployment-network spot checks (18 December 2026)
 
@@ -45,6 +45,39 @@ probe environment because the public egress IP and region differ.
 The Railway deployment has no nftables host egress boundary or Caddy proxy; it
 uses Railway's managed TLS edge, app-layer URL/DNS/TLS validation and the
 yt-dlp loopback proxy. These results do not change the public-release gates.
+
+## Mastodon adapter live checks (18 December 2026)
+
+Point-in-time checks of `/api/mastodon` and `/api/resolve` on the Railway
+private-test deployment (`https://sharesave-production.up.railway.app`, code
+commit `304e714`), which uses the documented public status API at
+`mastodon.social`. Only public `mastodon.social` status links are accepted;
+other instances and private statuses are out of scope. Requests were spaced to
+stay within the 12/minute per-client quota.
+
+| Case | Probe URL | Observed result |
+| --- | --- | --- |
+| Single image attachment | `https://mastodon.social/@idiot_cola/117809052227415863` | `POST /api/mastodon` HTTP 200 `application/json`, one option (`type: image`, `files.mastodon.social` JPEG URL). |
+| Multiple image attachments | `https://mastodon.social/@jesusJAT/117808950663545688` | `POST /api/mastodon` HTTP 200, three unique options (all `image`, `files.mastodon.social` JPEG URLs); not downloaded. |
+| Missing media | `https://mastodon.social/@rudigermeyer/117809159968573085` | HTTP 422 `{"detail":"No supported direct media attachments found on this public status."}`. |
+| Unavailable/nonexistent status | `https://mastodon.social/@probe/999999999999999999999` | HTTP 422 `{"detail":"Public status unavailable."}`. |
+| Resolve + inspect + download | `https://mastodon.social/@rumbleandhoney/117809112087877070` | `/api/resolve` HTTP 200 `{kind:"choices",source:"mastodon.social",options:[{url,type:"image",description:"..."}]}`; `/api/inspect` returned `70b3d8fbf39f4c5a.png`, `image/png`, 844,137 bytes; `/api/file` with those expected fields returned 844,137 bytes starting `89504e470d0a1a0a` (SHA-256 prefix `b8a4fd03e8d198b7`), `X-ShareSave-Name: 70b3d8fbf39f4c5a.png` and `X-ShareSave-Mime: image/png`. |
+| Attachment failing inspection | `https://mastodon.social/@hotsexyfatgirlchannel/117806955110162489` (video attachment, HEAD `Content-Type: video/mp4`, `Content-Length: 36323510`) | `/api/mastodon` returned the video option, then `/api/inspect` on its `files.mastodon.social` URL returned HTTP 413 `{"detail":"File exceeds the 32 MiB limit of this starter."}`. |
+| Other instance | `https://mastodon.online/@user/117806955110162489` | HTTP 422 `{"detail":"Only public mastodon.social status links are supported."}`. |
+
+Instance and federation limits (live probes plus implementation limits): the adapter accepts only
+`https://mastodon.social/@user/<numeric-id>` paths (the username is ignored for
+lookup; an optional trailing slash is accepted) and fetches only the fixed
+public status API path. The response must be public; private, direct and
+followers-only statuses, other Mastodon instances, remote account URLs using
+`@domain` in the path, and statuses whose API response is non-JSON, oversized
+or has ambiguous length are unsupported or rejected. Attachment URLs returned
+by mastodon.social are checked only for public HTTPS destination when the
+status is listed; type/size/content validation happens when the user selects
+one (as the 413 video case shows). Federated/remote origin URLs were not
+exercised beyond rejecting a non-`mastodon.social` instance link; listing and
+attachment fetch availability depend on mastodon.social's public API and rate
+limits. No physical-device or browser-flow UI check is recorded here.
 
 ## Other yt-dlp extractors probed
 
