@@ -20,6 +20,7 @@ SOCKET_TIMEOUT=12
 DNS_WORKERS=4
 quotas=SharedQuota(os.environ.get('SHARESAVE_QUOTA_DB','/tmp/sharesave-quota.sqlite3'))
 TRUSTED_PROXIES=trusted_networks(os.environ.get('SHARESAVE_TRUSTED_PROXY_IPS',''))
+TRUSTED_CLIENT_HEADER=os.environ.get('SHARESAVE_TRUSTED_CLIENT_HEADER','').strip().lower()
 dns_slots=threading.BoundedSemaphore(DNS_WORKERS)
 dns_pool=ThreadPoolExecutor(max_workers=DNS_WORKERS,thread_name_prefix='sharesave-dns')
 app=FastAPI(title='ShareSave media resolver',docs_url=None,redoc_url=None)
@@ -157,7 +158,7 @@ def source(raw,method,deadline=None,max_redirects=5):
             raise HTTPException(502,'Unable to reach the source or read its file information.')
 
 def peer_of(request):
-    return client_key(request,TRUSTED_PROXIES)
+    return client_key(request,TRUSTED_PROXIES,TRUSTED_CLIENT_HEADER)
 
 def guarded(operation):
     try:return operation()

@@ -12,7 +12,16 @@ def trusted_networks(raw):
     return tuple(networks)
 
 
-def client_key(request, networks):
+def client_key(request, networks, trusted_header=''):
+    if trusted_header:
+        values=request.headers.getlist(trusted_header)
+        if len(values)!=1 or ',' in values[0] or '%' in values[0]:
+            raise HTTPException(400,'Trusted proxy must provide one client IP address.')
+        try:client_ip=ipaddress.ip_address(values[0].strip())
+        except ValueError:raise HTTPException(400,'Trusted proxy supplied an invalid client IP address.')
+        if client_ip.is_unspecified or client_ip.is_multicast:
+            raise HTTPException(400,'Trusted proxy supplied an invalid client IP address.')
+        return str(client_ip)
     peer=request.client.host if request.client else 'unknown'
     try:peer_ip=ipaddress.ip_address(peer)
     except ValueError:return peer
