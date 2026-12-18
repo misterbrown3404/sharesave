@@ -5,20 +5,29 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit, urljoin, unquote, quote
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
+from pydantic import BaseModel, Field, ConfigDict
 from starlette.staticfiles import StaticFiles
 from quotas import SharedQuota, QuotaExceeded
 from content import SUPPORTED_MIMES, DANGEROUS_EXTENSIONS, TEXT_MIMES, verify_prefix, stream_verifier
 from identity import trusted_networks, client_key
-import resolver, ytdlp
+import resolver, ytdlp, shortcuts
 
 ROOT=Path(__file__).parent/'web'
 LIMIT=32*1024*1024
 DEADLINE=45
 SOCKET_TIMEOUT=12
 DNS_WORKERS=4
-quotas=SharedQuota(os.environ.get('SHARESAVE_QUOTA_DB','/tmp/sharesave-quota.sqlite3'))
+QUOTA_DB=os.environ.get('SHARESAVE_QUOTA_DB','/tmp/sharesave-quota.sqlite3')
+quotas=SharedQuota(QUOTA_DB)
+SHORTCUT_DB=os.environ.get('SHARESAVE_SHORTCUT_DB') or str(Path(QUOTA_DB).with_name('sharesave-shortcuts.sqlite3'))
+SHORTCUT_TMP=os.environ.get('SHARESAVE_SHORTCUT_TMP') or shortcuts.DEFAULT_TEMP_ROOT
+shortcut_store=shortcuts.ShortcutStore(SHORTCUT_DB,SHORTCUT_TMP)
+shortcut_store.recover()
+shortcut_pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix='sharesave-shortcut')
+shortcut_slots=threading.BoundedSemaphore(2)
 TRUSTED_PROXIES=trusted_networks(os.environ.get('SHARESAVE_TRUSTED_PROXY_IPS',''))
 TRUSTED_CLIENT_HEADER=os.environ.get('SHARESAVE_TRUSTED_CLIENT_HEADER','').strip().lower()
 dns_slots=threading.BoundedSemaphore(DNS_WORKERS)
@@ -32,6 +41,11 @@ class FileInput(Input):
     expected_mime: Optional[str]=Field(default=None,max_length=100)
     expected_size: Optional[int]=Field(default=None,ge=0,le=LIMIT)
     format_id: Optional[str]=Field(default=None,max_length=160)
+
+class ShortcutInput(Input):
+    format_id: Optional[str]=Field(default=None,max_length=160)
+    async_mode: bool=Field(default=False,alias='async')
+    model_config=ConfigDict(populate_by_name=True)
 
 def mastodon_id(raw):
     u=urlsplit(raw)
@@ -392,9 +406,348 @@ def file(data:FileInput,request:Request):
     try:return StreamingResponse(stream(),media_type='application/octet-stream',headers={'Content-Length':str(meta['size']),'Content-Disposition':"attachment; filename*=UTF-8''"+quote(meta['name']),'X-ShareSave-Name':quote(meta['name'],safe=''),'X-ShareSave-Mime':meta['mime'],'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
     except Exception:c.close();release(token);raise
 
+def shortcut_http_error(error):
+    detail=error.detail
+    if error.status_code==400:code='invalid_url';message='Use a public HTTPS link without credentials or custom ports.'
+    elif error.status_code==409:code='metadata_changed';message='The file changed since inspection. Inspect the link again.'
+    elif error.status_code==413:code='file_too_large';message='File exceeds the 32 MiB limit.'
+    elif error.status_code==429:code='rate_limited';message='Too many requests. Try again shortly.'
+    elif error.status_code==503:code='server_busy';message='The server is busy. Try again shortly.'
+    elif error.status_code==504:code='timeout';message='The source request timed out.'
+    else:code='request_rejected';message='The request could not be completed.'
+    if isinstance(detail,dict):
+        code=str(detail.get('code') or code);message=str(detail.get('message') or message)
+    elif isinstance(detail,str) and detail:message=detail
+    retry=error.headers.get('Retry-After') if error.headers else None
+    return shortcuts.ShortcutFailure(error.status_code,code,message,retry)
+
+def normalize_shortcut_error(error):
+    if isinstance(error,shortcuts.ShortcutFailure):return error
+    if isinstance(error,HTTPException):return shortcut_http_error(error)
+    if isinstance(error,resolver.ExtractionError):return shortcuts.ShortcutFailure(error.status,error.code,error.message)
+    if isinstance(error,sqlite3.Error):return shortcuts.ShortcutFailure(503,'server_busy','The shortcut job store is unavailable. Try again shortly.',5)
+    return shortcuts.ShortcutFailure(500,'server_error','The server could not prepare this download.')
+
+@app.exception_handler(RequestValidationError)
+async def shortcut_validation_handler(request,error):
+    if not request.url.path.startswith('/api/shortcut'):
+        return await request_validation_exception_handler(request,error)
+    errors=error.errors();first=errors[0] if errors else {}
+    if first.get('type')=='json_invalid':
+        message='Invalid JSON request body.'
+    else:
+        loc='.'.join(str(part) for part in first.get('loc',()) if part!='body')
+        message=f"Invalid request field '{loc}'." if loc else 'Invalid request body.'
+    return JSONResponse(status_code=422,headers={'Cache-Control':'no-store'},content={
+        'ok':False,'status':'failed','error':{'code':'invalid_request','message':message}})
+
+@app.exception_handler(shortcuts.ShortcutFailure)
+async def shortcut_failure_handler(request,error):
+    status='expired' if error.status==410 else 'failed'
+    content={'ok':False,'status':status,'error':{'code':error.code,'message':error.message}}
+    if error.job_id:content['job_id']=error.job_id
+    headers={'Cache-Control':'no-store'}
+    if error.retry_after:headers['Retry-After']=str(error.retry_after)
+    return JSONResponse(status_code=error.status,content=content,headers=headers)
+
+def shortcut_peer(request):
+    try:return peer_of(request)
+    except HTTPException as error:raise shortcut_http_error(error)
+
+def shortcut_acquire(request):
+    peer=shortcut_peer(request)
+    try:token=guarded(lambda:quotas.acquire(peer))
+    except HTTPException as error:raise shortcut_http_error(error)
+    return token,peer
+
+def shortcut_public_base(request):
+    configured=(os.environ.get('SHARESAVE_PUBLIC_BASE_URL') or '').strip()
+    if configured:
+        try:
+            u=urlsplit(configured)
+            host=(u.hostname or '').lower()
+            if (u.scheme not in ('https','http') or not host or u.username or u.password or
+                    u.query or u.fragment or u.path not in ('','/') or
+                    any(c.isspace() for c in configured)):
+                raise ValueError()
+            if u.scheme=='http' and host not in ('localhost','127.0.0.1','::1'):
+                raise ValueError()
+            return configured.rstrip('/')
+        except ValueError:
+            raise shortcuts.ShortcutFailure(503,'misconfigured','SHARESAVE_PUBLIC_BASE_URL must be a public HTTPS origin.')
+    raw=str(request.base_url);u=urlsplit(raw);host=(u.hostname or '').lower()
+    if not host or (u.scheme!='https' and host not in ('localhost','127.0.0.1','::1','testserver')):
+        raise shortcuts.ShortcutFailure(503,'misconfigured','Set SHARESAVE_PUBLIC_BASE_URL to this server’s public HTTPS origin.')
+    return raw.rstrip('/')
+
+def shortcut_status_url(request,job_id):
+    return shortcut_public_base(request)+'/api/shortcut/job/'+quote(job_id,safe='')
+
+def shortcut_ready_json(request,job):
+    now=time.time();base=shortcut_public_base(request)
+    return {
+        'ok':True,'status':'ready','job_id':job['id'],
+        'filename':job['name'],'mime_type':job['mime'],'size':job['size'],
+        'download_url':base+'/api/shortcut/file/'+quote(job['token'],safe='')+'/'+quote(job['name'],safe=''),
+        'expires_at':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime(job['expires'])),
+        'expires_in':max(0,int(job['expires']-now)),
+        'save_to':shortcuts.safe_download_target(job['mime']),
+        'kind':job['kind'],'source':job['source'],'platform_label':job['platform_label'],
+        'title':job['title'],'format_id':job['format_id'],
+        'status_url':shortcut_status_url(request,job['id']),
+        'limit_bytes':LIMIT,
+        'verification':'file_staged_unverified_save',
+        'note':'Download download_url, then save to Photos or Files. ShareSave cannot verify the OS save.',
+    }
+
+def shortcut_pending_json(request,job,status='pending'):
+    return {'ok':True,'status':status,'job_id':job['id'],
+            'status_url':shortcut_status_url(request,job['id']),'poll_after_ms':2000}
+
+def stage_direct(raw,deadline,job_dir,expected=None):
+    c,r,meta=source(raw,'GET',deadline)
+    handle=None
+    try:
+        if expected:
+            if ((expected.get('name') is not None and expected['name']!=meta['name']) or
+                    (expected.get('mime') is not None and expected['mime']!=meta['mime']) or
+                    (expected.get('size') is not None and expected['size']!=meta['size'])):
+                raise HTTPException(409,'The file changed since inspection. Inspect the link again.')
+        prefix=b'';target=min(512,meta['size'])
+        while len(prefix)<target:
+            c.refresh_timeout()
+            chunk=r.read1(target-len(prefix))
+            if time.monotonic()>=deadline:raise HTTPException(504,'Source request timed out.')
+            if not chunk:raise HTTPException(502,'Incomplete source transfer.')
+            prefix+=chunk
+        try:
+            verify_prefix(meta['mime'],prefix,len(prefix)==meta['size'])
+            check_stream=stream_verifier(prefix,meta['mime'],meta['size'])
+            if check_stream and len(prefix)==meta['size']:
+                check_stream(b'',final=True);check_stream=None
+        except ValueError as error:raise HTTPException(422,str(error))
+        handle=open(os.path.join(job_dir,'payload'),'wb')
+        handle.write(prefix);left=meta['size']-len(prefix)
+        while left:
+            c.refresh_timeout()
+            chunk=r.read1(min(65536,left))
+            if time.monotonic()>=deadline:raise HTTPException(504,'Source request timed out.')
+            if not chunk:raise HTTPException(502,'Incomplete source transfer.')
+            if check_stream:
+                try:check_stream(chunk)
+                except ValueError as error:raise HTTPException(422,str(error))
+            handle.write(chunk);left-=len(chunk)
+        if check_stream:
+            try:check_stream(b'',final=True)
+            except ValueError as error:raise HTTPException(422,str(error))
+        handle.close();handle=None
+        return meta
+    except HTTPException:raise
+    except TimeoutError:raise HTTPException(504,'Source request timed out.')
+    except (OSError,http.client.HTTPException):
+        if time.monotonic()>=deadline:raise HTTPException(504,'Source request timed out.')
+        raise HTTPException(502,'Unable to read the source file.')
+    finally:
+        if handle:
+            try:handle.close()
+            except OSError:pass
+        c.close()
+
+def stage_media(raw,info,format_id,deadline,job_dir):
+    formats=info.get('formats') or []
+    selector=format_id or info.get('selected')
+    choice=next((f for f in formats if isinstance(f,dict) and f.get('id')==selector),None)
+    if choice is None:
+        raise resolver.ExtractionError('invalid_format','Choose one of the listed media formats.')
+    try:
+        item=ytdlp.download(raw,selector,deadline,resolve_public_proxy,platform=info.get('platform'))
+    except resolver.ExtractionError:raise
+    tempbase=item.get('tempdir');path=Path(item['path'])
+    try:
+        if choice.get('name') is not None and choice['name']!=item['name']:
+            raise HTTPException(409,'The file changed since inspection. Inspect the link again.')
+        if choice.get('mime') is not None and choice['mime']!=item['mime']:
+            raise HTTPException(409,'The file changed since inspection. Inspect the link again.')
+        if item['mime'] not in SUPPORTED_MIMES:
+            raise resolver.ExtractionError('unsupported_container','The extracted media container is not supported.')
+        try:verify_local_file(path,item['mime'],item['size'])
+        except (ValueError,OSError):
+            raise resolver.ExtractionError('invalid_media','The extracted media did not pass content validation.')
+        shutil.move(str(path),os.path.join(job_dir,'payload'))
+        return {'kind':'media','name':item['name'],'mime':item['mime'],'size':item['size'],
+                'source':info.get('platform') or 'media','platform_label':info.get('platform_label') or 'Web media',
+                'title':info.get('title') or item['name'],'format_id':selector}
+    finally:
+        if tempbase:shutil.rmtree(tempbase,ignore_errors=True)
+
+def prepare_shortcut_file(raw,format_id,deadline,job_dir):
+    info=resolve_url(raw,deadline)
+    kind=info.get('kind')
+    if kind=='file':
+        meta=stage_direct(raw,deadline,job_dir,expected=info)
+        return {'kind':'file','name':meta['name'],'mime':meta['mime'],'size':meta['size'],
+                'source':meta['host'],'platform_label':meta['host'],'title':meta['name'],'format_id':None}
+    if kind=='choices':
+        options=info.get('options') or []
+        if not options or not isinstance(options[0],dict) or not options[0].get('url'):
+            raise HTTPException(422,'No supported public attachments found on this status.')
+        meta=stage_direct(options[0]['url'],deadline,job_dir)
+        return {'kind':'file','name':meta['name'],'mime':meta['mime'],'size':meta['size'],
+                'source':'mastodon.social','platform_label':'Mastodon','title':meta['name'],'format_id':None}
+    if kind=='media':
+        return stage_media(raw,info,format_id,deadline,job_dir)
+    raise HTTPException(502,'The resolver returned an unexpected response.')
+
+def execute_shortcut_job(job_id,peer,lease,raw,format_id,deadline):
+    job_dir=shortcut_store.new_job_dir(job_id)
+    try:
+        result=prepare_shortcut_file(raw,format_id,deadline,job_dir)
+        try:guarded(lambda:quotas.reserve_bytes(lease,peer,result['size']))
+        except HTTPException as error:raise shortcut_http_error(error)
+        ready=shortcut_store.set_ready(job_id,tempdir=job_dir,ttl=shortcuts.link_ttl(),**result)
+        if not ready:
+            raise shortcuts.ShortcutFailure(410,'job_expired','This shortcut job expired before it was ready.')
+        return ready
+    except Exception:
+        shutil.rmtree(job_dir,ignore_errors=True)
+        raise
+
+def run_async_shortcut(job_id,peer,lease,raw,format_id):
+    try:
+        if not shortcut_store.set_processing(job_id):return
+        deadline=time.monotonic()+DEADLINE
+        execute_shortcut_job(job_id,peer,lease,raw,format_id,deadline)
+    except Exception as error:
+        failure=normalize_shortcut_error(error)
+        try:shortcut_store.set_failed(job_id,failure.status,failure.code,failure.message,failure.retry_after)
+        except sqlite3.Error:pass
+    finally:
+        release(lease);shortcut_slots.release()
+
+@app.post('/api/shortcut/download')
+def shortcut_download(data:ShortcutInput,request:Request):
+    lease,peer=shortcut_acquire(request);job=None;submitted=False
+    try:
+        shortcut_public_base(request)
+        if data.async_mode:
+            if not shortcut_slots.acquire(blocking=False):
+                raise shortcuts.ShortcutFailure(503,'shortcut_busy','The server is busy preparing another shortcut download. Try again shortly.',5)
+            try:
+                job=shortcut_store.create_job(peer,data.url,data.format_id,state='queued')
+                shortcut_pool.submit(run_async_shortcut,job['id'],peer,lease,data.url,data.format_id)
+                submitted=True;lease=None
+            except Exception:
+                shortcut_slots.release();raise
+            return JSONResponse(status_code=202,content=shortcut_pending_json(request,job),headers={'Cache-Control':'no-store'})
+        job=shortcut_store.create_job(peer,data.url,data.format_id,state='processing')
+        ready=execute_shortcut_job(job['id'],peer,lease,data.url,data.format_id,time.monotonic()+DEADLINE)
+        return JSONResponse(content=shortcut_ready_json(request,ready),headers={'Cache-Control':'no-store'})
+    except Exception as error:
+        failure=normalize_shortcut_error(error)
+        if job and not failure.job_id:failure.job_id=job['id']
+        if job and (not data.async_mode or not submitted):
+            try:shortcut_store.set_failed(job['id'],failure.status,failure.code,failure.message,failure.retry_after)
+            except sqlite3.Error:pass
+        raise failure
+    finally:
+        if lease is not None:release(lease)
+
+@app.get('/api/shortcut/job/{job_id}')
+def shortcut_job(job_id:str,request:Request):
+    peer=shortcut_peer(request)
+    try:status,row=shortcut_store.get_job(job_id,peer)
+    except sqlite3.Error:
+        raise shortcuts.ShortcutFailure(503,'server_busy','The shortcut job store is unavailable. Try again shortly.',5)
+    if status=='not_found':
+        raise shortcuts.ShortcutFailure(404,'job_not_found','This shortcut job was not found.')
+    if status=='expired':
+        raise shortcuts.ShortcutFailure(410,'job_expired','This shortcut job has expired. Run the shortcut again.')
+    if row['state']=='failed':
+        headers={'Cache-Control':'no-store'}
+        if row['error_retry_after']:headers['Retry-After']=str(row['error_retry_after'])
+        return JSONResponse(status_code=row['error_status'] or 422,headers=headers,content={
+            'ok':False,'status':'failed','job_id':row['id'],
+            'error':{'code':row['error_code'] or 'extraction_failed',
+                     'message':row['error_message'] or 'The download could not be prepared.'}})
+    try:
+        if row['state']=='ready':
+            return JSONResponse(content=shortcut_ready_json(request,row),headers={'Cache-Control':'no-store'})
+        return JSONResponse(content=shortcut_pending_json(request,row,'pending' if row['state']=='queued' else 'processing'),
+                            headers={'Cache-Control':'no-store'})
+    except shortcuts.ShortcutFailure as error:
+        error.job_id=row['id'];raise
+
+@app.get('/api/shortcut/file/{token}/{filename}')
+def shortcut_file(token:str,filename:str,request:Request):
+    if request.method=='HEAD':
+        raise shortcuts.ShortcutFailure(405,'method_not_allowed','Use GET to download the staged file.')
+    lease,peer=shortcut_acquire(request)
+    row=None
+    try:
+        try:status,row=shortcut_store.claim(token,peer)
+        except sqlite3.Error:
+            raise shortcuts.ShortcutFailure(503,'server_busy','The shortcut job store is unavailable. Try again shortly.',5)
+        if status=='not_found':
+            raise shortcuts.ShortcutFailure(404,'link_not_found','This download link is not valid.')
+        if status!='ok':
+            raise shortcuts.ShortcutFailure(410,'link_expired','This download link has expired or was already used. Run the shortcut again.')
+        path=Path(str(row.get('tempdir') or ''))/'payload'
+        try:handle=open(path,'rb')
+        except OSError:
+            shortcut_store.mark_delivered(row['id'])
+            raise shortcuts.ShortcutFailure(410,'link_expired','This download link has expired or was already used. Run the shortcut again.')
+    except Exception:
+        release(lease);raise
+    size=int(row['size']);name=row['name'];mime=row['mime'];tempdir=row['tempdir'];job_id=row['id']
+    def stream():
+        try:
+            left=size
+            while left:
+                chunk=handle.read(min(65536,left))
+                if not chunk:raise IOError('Incomplete staged file.')
+                left-=len(chunk)
+                yield chunk
+        finally:
+            try:handle.close()
+            except OSError:pass
+            shutil.rmtree(tempdir,ignore_errors=True)
+            shortcut_store.mark_delivered(job_id)
+            release(lease)
+    headers={'Content-Length':str(size),
+             'Content-Disposition':"attachment; filename*=UTF-8''"+quote(name,safe=''),
+             'X-ShareSave-Name':quote(name,safe=''),'X-ShareSave-Mime':mime,
+             'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}
+    try:
+        response=StreamingResponse(stream(),media_type=mime,headers=headers)
+    except Exception:
+        try:handle.close()
+        except OSError:pass
+        shutil.rmtree(tempdir,ignore_errors=True)
+        shortcut_store.mark_delivered(job_id)
+        release(lease);raise
+    return response
+
+@app.get('/api/ios/config')
+def ios_config():
+    url,error=shortcuts.ios_shortcut_link()
+    return JSONResponse(headers={'Cache-Control':'no-store'},content={
+        'configured':bool(url),'shortcut_url':url,'configuration_error':error,
+        'api_endpoint':'/api/shortcut/download','method':'POST','async_supported':True,
+        'link_ttl_seconds':shortcuts.link_ttl(),'max_bytes':LIMIT,
+        'save_targets':['photos','files'],
+        'note':'ShareSave stages and validates the file. Saving is performed by the Shortcut and cannot be verified by ShareSave.'})
+
+@app.get('/ios',include_in_schema=False)
+def ios_page():
+    return FileResponse(ROOT/'ios.html',media_type='text/html')
+
 @app.middleware('http')
 async def headers(request,call_next):
-    response=await call_next(request);response.headers['Referrer-Policy']='no-referrer';response.headers['X-Content-Type-Options']='nosniff';response.headers['X-Frame-Options']='DENY';response.headers['Permissions-Policy']='camera=(), microphone=(), geolocation=()';response.headers['Content-Security-Policy']="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";return response
+    response=await call_next(request);response.headers['Referrer-Policy']='no-referrer';response.headers['X-Content-Type-Options']='nosniff';response.headers['X-Frame-Options']='DENY';response.headers['Permissions-Policy']='camera=(), microphone=(), geolocation=()';response.headers['Content-Security-Policy']="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    path=request.url.path
+    if path=='/ios' or path.startswith('/api/shortcut') or path.startswith('/api/ios'):
+        response.headers.setdefault('Cache-Control','no-store')
+    return response
 @app.get('/share',include_in_schema=False)
 def share():return FileResponse(ROOT/'index.html',headers={'Cache-Control':'no-store'})
 app.mount('/',StaticFiles(directory=ROOT,html=True),name='web')

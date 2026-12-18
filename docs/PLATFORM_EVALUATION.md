@@ -92,6 +92,27 @@ other public HTTPS pages and applies the same validation and error mapping.
   generic `extraction_failed`. Unsupported or blocked sources are never presented
   as working support.
 
+## Apple Shortcuts handoff (18 December 2026)
+
+`POST /api/shortcut/download` uses the same resolver, URL/IP/TLS validation,
+content validators, 32 MiB cap, identity and quota rules as the web flow, so it
+does not add platform coverage. It stages one validated file (direct file,
+first listed public `mastodon.social` attachment, or selected extracted media)
+in a private temporary directory and returns a short-lived, single-use,
+peer-bound download link; it never claims iOS completed a Photos/Files save.
+The `/ios` page documents the exact Shortcut actions and optional `async: true`
+polling. `SHARESAVE_IOS_SHORTCUT_URL` is unset/no shortcut link is published by
+default; the install button remains disabled until an operator configures a
+validated iCloud Shortcut link. Physical-iPhone testing and the final OS save
+remain unverified.
+
+Live endpoint verification from the Railway deployment and the results of any
+direct/media Shortcut downloads are recorded in the deployment notes. Platform
+support/error behavior for Facebook, Instagram, Streamable, SoundCloud and
+other sources remains exactly as recorded above; Shortcut requests receive the
+same honest JSON errors (for example `extraction_failed` or
+`login_required`) when extraction fails.
+
 ## Reproduce
 
 The probes used the same public URLs listed above through

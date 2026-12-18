@@ -6,6 +6,7 @@
 !identity.py
 !resolver.py
 !ytdlp.py
+!shortcuts.py
 !requirements.txt
 !web/
 !web/**
