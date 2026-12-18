@@ -123,6 +123,43 @@ def verify_png_stream(doc, chunk=7, mime='image/png'):
     check(b'', final=True)
 
 
+def gif_subblocks(data, block=3):
+    out = bytearray()
+    for offset in range(0, len(data), block):
+        part = data[offset:offset + block]
+        out.append(len(part))
+        out.extend(part)
+    return bytes(out) + b'\x00'
+
+
+def gif_image(left=0, top=0, width=2, height=2, lct=None, lct_bits=0, lzw=2,
+              data=b'abc', block=3):
+    packed = (0x80 if lct is not None else 0) | (lct_bits & 7)
+    out = struct.pack('<HHHHB', left, top, width, height, packed)
+    if lct is not None:
+        out += lct
+    return b'\x2c' + out + bytes([lzw]) + gif_subblocks(data, block)
+
+
+def make_gif(width=4, height=3, version=b'89a', gct=b'\x00' * 6, gct_bits=0,
+             frames=None, extensions=b'', trailer=b'\x3b'):
+    packed = (0x80 if gct is not None else 0) | (gct_bits & 7)
+    out = b'GIF' + version + struct.pack('<HHBBB', width, height, packed, 0, 0)
+    if gct is not None:
+        out += gct
+    if frames is None:
+        frames = [gif_image(width=width, height=height)]
+    return out + extensions + b''.join(frames) + trailer
+
+
+def verify_gif_stream(doc, chunk=7, mime='image/gif'):
+    verify_prefix(mime, doc[:512])
+    check = stream_verifier(doc[:min(chunk, len(doc))], mime, len(doc))
+    for offset in range(min(chunk, len(doc)), len(doc), chunk):
+        check(doc[offset:offset + chunk])
+    check(b'', final=True)
+
+
 class ContentTests(unittest.TestCase):
     def test_matching_common_formats(self):
         cases = [
@@ -641,6 +678,89 @@ class ContentTests(unittest.TestCase):
         with patch('content.PNG_MAX_CHUNKS', 2):
             with self.assertRaisesRegex(ValueError, 'too many chunks'):
                 verify_png_stream(base, chunk=7)
+
+    def test_gif_stream_verifier_accepts_valid_frames_extensions_and_palettes(self):
+        extensions = (
+            b'\x21\xf9\x04\x00\x00\x00\x00\x00' +
+            b'\x21\xff\x0bNETSCAPE2.0' + gif_subblocks(b'\x01\x00\x00', 3) +
+            b'\x21\xfe' + gif_subblocks(b'hi', 1) +
+            b'\x21\x01\x0c' + b'\x00' * 12 + gif_subblocks(b'plain', 2))
+        compact = make_gif(extensions=extensions, frames=[
+            gif_image(width=2, height=2, data=b'abcde', block=2),
+            gif_image(left=1, top=1, width=2, height=2, lct=b'\x00' * 12, lct_bits=1,
+                      lzw=8, data=bytes(range(64)), block=7),
+        ])
+        for split in range(len(compact) + 1):
+            with self.subTest(split=split):
+                check = stream_verifier(compact[:split], 'image/gif', len(compact))
+                check(compact[split:], final=True)
+        check = stream_verifier(b'', 'image/gif', len(compact))
+        for byte in compact:
+            check(bytes([byte]))
+        check(b'', final=True)
+        verify_gif_stream(make_gif(version=b'87a'), chunk=1)
+        verify_gif_stream(make_gif(width=8192, height=8192, frames=[
+            gif_image(width=8192, height=8192, data=b'x')]), chunk=64)
+        verify_gif_stream(make_gif(gct=None, frames=[
+            gif_image(width=4, height=3, lct=b'\x04\x05\x06\x07\x08\x09', data=b'x')]),
+            chunk=3)
+        verify_gif_stream(make_gif(frames=[
+            gif_image(width=4, height=3, data=bytes(range(256)) * 2, block=255)]), chunk=700)
+
+    def test_gif_stream_verifier_rejects_malformed_and_unsafe_gifs(self):
+        base = make_gif()
+        with self.assertRaisesRegex(ValueError, 'trailing data'):
+            verify_gif_stream(base + b'x', chunk=7)
+        for truncated in (base[:-1], base[:-4], base[:10], base[:15], base[:13]):
+            with self.subTest(length=len(truncated)):
+                with self.assertRaisesRegex(ValueError, 'incomplete'):
+                    verify_gif_stream(truncated, chunk=7)
+        with self.assertRaisesRegex(ValueError, 'invalid block introducer'):
+            verify_gif_stream(make_gif(trailer=b'\x99\x3b'), chunk=7)
+        for width, height in [(0, 3), (4, 0), (8192, 8193)]:
+            with self.subTest(width=width, height=height):
+                with self.assertRaisesRegex(ValueError, 'dimensions are unsupported or too large'):
+                    verify_gif_stream(make_gif(width=width, height=height), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'contains no image frames'):
+            verify_gif_stream(make_gif(frames=[]), chunk=7)
+        for frame in [
+            gif_image(width=0, height=1), gif_image(width=1, height=0),
+            gif_image(left=3, top=0, width=2, height=2),
+            gif_image(left=0, top=2, width=2, height=2),
+        ]:
+            with self.subTest(frame=frame[:9]):
+                with self.assertRaisesRegex(ValueError, 'image frame is empty or outside'):
+                    verify_gif_stream(make_gif(frames=[frame]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'missing a color table'):
+            verify_gif_stream(make_gif(gct=None), chunk=7)
+        for minimum in (0, 1, 9, 255):
+            with self.subTest(minimum=minimum):
+                with self.assertRaisesRegex(ValueError, 'LZW minimum code size'):
+                    verify_gif_stream(make_gif(frames=[
+                        gif_image(width=4, height=3, lzw=minimum)]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'has no data sub-blocks'):
+            verify_gif_stream(make_gif(frames=[
+                gif_image(width=4, height=3, data=b'')]), chunk=7)
+        with patch('content.GIF_MAX_FRAMES', 2):
+            with self.assertRaisesRegex(ValueError, 'too many image frames'):
+                verify_gif_stream(make_gif(frames=[
+                    gif_image(width=4, height=3) for _ in range(3)]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'unsupported extension block'):
+            verify_gif_stream(make_gif(extensions=b'\x21\x99\x00'), chunk=7)
+        for bad_gce in [
+            b'\x21\xf9\x04\x00\x00\x00\x00\x01',
+            b'\x21\xf9\x03\x00\x00\x00\x00\x00',
+        ]:
+            with self.subTest(gce=bad_gce):
+                with self.assertRaisesRegex(ValueError, 'malformed graphic control extension'):
+                    verify_gif_stream(make_gif(extensions=bad_gce), chunk=7)
+        for bad_header in [b'\x21\xff\x0a' + b'x' * 10, b'\x21\x01\x0b' + b'x' * 11]:
+            with self.subTest(header=bad_header[:3]):
+                with self.assertRaisesRegex(ValueError, 'malformed extension header'):
+                    verify_gif_stream(make_gif(extensions=bad_header), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            verify_gif_stream(make_gif(frames=[], extensions=b'\x21\xf9\x04\x00\x00',
+                                       trailer=b''), chunk=7)
 
 
 if __name__ == '__main__':

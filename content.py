@@ -1,6 +1,6 @@
 """Small, explicit file-signature gate for the direct-file relay.
 
-Checks container headers, JSON syntax, CSV structure and ZIP/OOXML/GZIP/TAR/PNG
+Checks container headers, JSON syntax, CSV structure and ZIP/OOXML/GZIP/TAR/PNG/GIF
 containers; not safety, semantics or malware status.
 """
 import codecs, re, struct, zlib
@@ -226,6 +226,179 @@ class PNGStreamVerifier:
             self.done = True
             return
         self.state = 'chunk_header'
+
+
+GIF_MAX_FRAMES = 2048
+GIF_MAX_PIXELS = 64 * 1024 * 1024
+GIF_EXTENSIONS = {0x01, 0xF9, 0xFE, 0xFF}
+
+
+class GIFStreamVerifier:
+    """Incremental GIF87a/89a block, palette, frame and dimension policy check.
+
+    Validates the logical screen descriptor, color-table sizes, image
+    descriptors within the canvas, LZW minimum code sizes, sub-block framing,
+    known extension headers, frame count and pixel caps, at least one image
+    frame and the trailer with no trailing bytes. LZW image data is not
+    decompressed or decoded and extension payload semantics are not inspected.
+    """
+    def __init__(self, total_size):
+        self.total_size = total_size
+        self.buf = bytearray()
+        self.consumed = 0
+        self.state = 'header'
+        self.done = False
+        self.width = 0
+        self.height = 0
+        self.has_gct = False
+        self.frames = 0
+        self.image_has_data = False
+        self.ext_label = None
+
+    def feed(self, data, final=False):
+        if data:
+            if self.done:
+                raise ValueError('GIF response has trailing data.')
+            if self.consumed + len(self.buf) + len(data) > self.total_size:
+                raise ValueError('GIF response has trailing data or an unexpected length.')
+            self.buf.extend(data)
+        self._drain()
+        if final and not self.done:
+            raise ValueError('GIF response is incomplete.')
+
+    def _take(self, count):
+        data = bytes(self.buf[:count])
+        del self.buf[:count]
+        self.consumed += count
+        return data
+
+    def _drain(self):
+        while True:
+            if self.state == 'done':
+                if self.buf or self.consumed != self.total_size:
+                    raise ValueError('GIF response has trailing data or an unexpected length.')
+                return
+            if self.state == 'header':
+                if len(self.buf) < 13:
+                    return
+                if bytes(self.buf[:6]) not in (b'GIF87a', b'GIF89a'):
+                    raise ValueError('GIF response has an invalid signature.')
+                width, height = struct.unpack('<HH', bytes(self.buf[6:10]))
+                if width == 0 or height == 0 or width * height > GIF_MAX_PIXELS:
+                    raise ValueError('GIF response dimensions are unsupported or too large.')
+                packed = self.buf[10]
+                self.has_gct = bool(packed & 0x80)
+                table = 3 << ((packed & 7) + 1) if self.has_gct else 0
+                if len(self.buf) < 13 + table:
+                    return
+                self._take(13 + table)
+                self.width = width
+                self.height = height
+                self.state = 'block'
+                continue
+            if self.state == 'block':
+                if not self.buf:
+                    return
+                introducer = self.buf[0]
+                if introducer == 0x2C:
+                    self._take(1)
+                    self.state = 'image'
+                    continue
+                if introducer == 0x21:
+                    self._take(1)
+                    self.state = 'ext_label'
+                    continue
+                if introducer == 0x3B:
+                    self._take(1)
+                    if self.frames == 0:
+                        raise ValueError('GIF response contains no image frames.')
+                    if self.buf or self.consumed != self.total_size:
+                        raise ValueError('GIF response has trailing data after its trailer.')
+                    self.state = 'done'
+                    self.done = True
+                    return
+                raise ValueError('GIF response contains an invalid block introducer.')
+            if self.state == 'image':
+                if len(self.buf) < 9:
+                    return
+                left, top, frame_width, frame_height = struct.unpack('<HHHH', bytes(self.buf[:8]))
+                packed = self.buf[8]
+                if (frame_width == 0 or frame_height == 0 or
+                        left + frame_width > self.width or top + frame_height > self.height):
+                    raise ValueError('GIF response image frame is empty or outside the canvas.')
+                has_lct = bool(packed & 0x80)
+                table = 3 << ((packed & 7) + 1) if has_lct else 0
+                if not self.has_gct and not has_lct:
+                    raise ValueError('GIF response image is missing a color table.')
+                if self.frames >= GIF_MAX_FRAMES:
+                    raise ValueError('GIF response contains too many image frames.')
+                need = 10 + table
+                if len(self.buf) < need:
+                    return
+                minimum = self.buf[9 + table]
+                if not 2 <= minimum <= 8:
+                    raise ValueError('GIF response has an unsupported LZW minimum code size.')
+                self._take(need)
+                self.frames += 1
+                self.image_has_data = False
+                self.state = 'image_blocks'
+                continue
+            if self.state in ('image_blocks', 'ext_blocks'):
+                if not self._subblock(self.state == 'image_blocks'):
+                    return
+                continue
+            if self.state == 'ext_label':
+                if not self.buf:
+                    return
+                label = self.buf[0]
+                if label not in GIF_EXTENSIONS:
+                    raise ValueError('GIF response uses an unsupported extension block.')
+                self._take(1)
+                self.ext_label = label
+                if label == 0xF9:
+                    self.state = 'ext_gce'
+                elif label in (0x01, 0xFF):
+                    self.state = 'ext_fixed'
+                else:
+                    self.state = 'ext_blocks'
+                continue
+            if self.state == 'ext_gce':
+                if len(self.buf) < 6:
+                    return
+                if self.buf[0] != 4 or self.buf[5] != 0:
+                    raise ValueError('GIF response has a malformed graphic control extension.')
+                self._take(6)
+                self.state = 'block'
+                continue
+            if self.state == 'ext_fixed':
+                if not self.buf:
+                    return
+                expected = 12 if self.ext_label == 0x01 else 11
+                if self.buf[0] != expected:
+                    raise ValueError('GIF response has a malformed extension header.')
+                if len(self.buf) < 1 + expected:
+                    return
+                self._take(1 + expected)
+                self.state = 'ext_blocks'
+                continue
+            raise ValueError('GIF response has an invalid state.')
+
+    def _subblock(self, image):
+        if not self.buf:
+            return False
+        size = self.buf[0]
+        if size == 0:
+            if image and not self.image_has_data:
+                raise ValueError('GIF response image has no data sub-blocks.')
+            self._take(1)
+            self.state = 'block'
+            return True
+        if len(self.buf) < 1 + size:
+            return False
+        self._take(1 + size)
+        if image:
+            self.image_has_data = True
+        return True
 
 
 def _tar_octal(field, label):
@@ -1268,6 +1441,10 @@ def stream_verifier(prefix, mime, total_size):
         return check.feed
     if mime == 'image/png':
         check = PNGStreamVerifier(total_size)
+        check.feed(prefix)
+        return check.feed
+    if mime == 'image/gif':
+        check = GIFStreamVerifier(total_size)
         check.feed(prefix)
         return check.feed
     return None

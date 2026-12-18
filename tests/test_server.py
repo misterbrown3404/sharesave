@@ -26,6 +26,12 @@ def make_tar(entries):
 def make_png(idat=b'fake'):
     def chunk(ctype,data):return struct.pack('>I',len(data))+ctype+data+struct.pack('>I',zlib.crc32(ctype+data)&0xffffffff)
     return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',2,2,8,2,0,0,0))+chunk(b'IDAT',idat)+chunk(b'IEND',b'')
+def make_gif(payload=b'abc'):
+    blocks=b''
+    for i in range(0,len(payload),255):
+        part=payload[i:i+255];blocks+=bytes([len(part)])+part
+    return (b'GIF89a'+struct.pack('<HHBBB',2,2,0x80,0,0)+b'\x00'*6+
+            b'\x2c'+struct.pack('<HHHHB',0,0,2,2,0)+b'\x02'+blocks+b'\x00\x3b')
 class Tests(unittest.TestCase):
     def setUp(self):
         self.tempdir=tempfile.TemporaryDirectory()
@@ -495,6 +501,49 @@ class Tests(unittest.TestCase):
         with patch('server.source',return_value=(con,r,meta)):
             with self.assertRaises(Exception):
                 TestClient(server.app).post('/api/file',json={'url':'https://example.com/b.png'})
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_valid_gif_transfer_including_split_prefix(self):
+        small=make_gif()
+        con=MagicMock();r=MagicMock();r.read1.return_value=small
+        meta={'name':'a.gif','size':len(small),'host':'example.com','mime':'image/gif'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.gif'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,small)
+        self.assertEqual(res.headers['x-sharesave-mime'],'image/gif')
+        body=make_gif(bytes(range(256))*3)
+        self.assertGreater(len(body),512)
+        prefix,chunk=body[:512],body[512:]
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'b.gif','size':len(body),'host':'example.com','mime':'image/gif'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/b.gif'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,body)
+        self.assertEqual(res.headers['content-length'],str(len(body)))
+        con.close.assert_called()
+    def test_invalid_gif_prefix_rejected_before_headers(self):
+        body=make_gif()[:-1]+b'X'
+        con=MagicMock();r=MagicMock();r.read1.return_value=body
+        meta={'name':'a.gif','size':len(body),'host':'example.com','mime':'image/gif'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.gif'})
+        self.assertEqual(res.status_code,422)
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_streamed_gif_failure_aborts_and_releases(self):
+        body=make_gif(bytes(range(256))*3)
+        self.assertGreater(len(body),512)
+        body=body[:-1]+b'X'
+        prefix,chunk=body[:512],body[512:]
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'b.gif','size':len(body),'host':'example.com','mime':'image/gif'}
+        with patch('server.source',return_value=(con,r,meta)):
+            with self.assertRaises(Exception):
+                TestClient(server.app).post('/api/file',json={'url':'https://example.com/b.gif'})
         con.close.assert_called()
         with server.quotas.transaction() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
