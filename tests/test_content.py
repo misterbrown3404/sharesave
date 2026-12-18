@@ -214,6 +214,60 @@ def verify_jpeg_stream(doc, chunk=7, mime='image/jpeg'):
     check(b'', final=True)
 
 
+def webp_chunk(fourcc, payload):
+    return fourcc + struct.pack('<I', len(payload)) + payload + (b'\x00' if len(payload) & 1 else b'')
+
+
+def webp_doc(*chunks):
+    body = b'WEBP' + b''.join(chunks)
+    return b'RIFF' + struct.pack('<I', len(body)) + body
+
+
+def vp8_payload(width=2, height=2, tail=b'x', first_part=4, key_frame=True,
+                start=b'\x9d\x01\x2a'):
+    tag = (first_part << 5) | 0x10 | (0 if key_frame else 1)
+    return (tag.to_bytes(3, 'little') + start + struct.pack('<HH', width, height) +
+            b'\x00' * first_part + tail)
+
+
+def vp8l_payload(width=2, height=2, alpha=False, version=0, tail=b'x'):
+    bits = (width - 1) | ((height - 1) << 14) | ((1 if alpha else 0) << 28) | (version << 29)
+    return b'\x2f' + struct.pack('<I', bits) + tail
+
+
+def vp8x_payload(flags, width=2, height=2, reserved=b'\x00\x00\x00'):
+    return (bytes([flags]) + reserved + (width - 1).to_bytes(3, 'little') +
+            (height - 1).to_bytes(3, 'little'))
+
+
+def alph_payload(method=0, raw_len=0, extra=b'', pre=0, filt=0):
+    return bytes([(pre << 4) | ((filt & 3) << 2) | method]) + bytes(raw_len) + extra
+
+
+def anmf_payload(x=0, y=0, width=2, height=2, duration=100, flags=0, data=b''):
+    return ((x // 2).to_bytes(3, 'little') + (y // 2).to_bytes(3, 'little') +
+            (width - 1).to_bytes(3, 'little') + (height - 1).to_bytes(3, 'little') +
+            int(duration).to_bytes(3, 'little') + bytes([flags]) + data)
+
+
+def make_webp_simple(kind='vp8', width=2, height=2, tail=b'abc'):
+    if kind == 'vp8':
+        return webp_doc(webp_chunk(b'VP8 ', vp8_payload(width, height, tail=tail)))
+    return webp_doc(webp_chunk(b'VP8L', vp8l_payload(width, height, tail=tail)))
+
+
+def make_webp_extended(flags=0, width=2, height=2, chunks=()):
+    return webp_doc(webp_chunk(b'VP8X', vp8x_payload(flags, width, height)), *chunks)
+
+
+def verify_webp_stream(doc, chunk=7, mime='image/webp'):
+    verify_prefix(mime, doc[:512])
+    check = stream_verifier(doc[:min(chunk, len(doc))], mime, len(doc))
+    for offset in range(min(chunk, len(doc)), len(doc), chunk):
+        check(doc[offset:offset + chunk])
+    check(b'', final=True)
+
+
 class ContentTests(unittest.TestCase):
     def test_matching_common_formats(self):
         cases = [
@@ -961,6 +1015,307 @@ class ContentTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     verify_jpeg_stream(make_jpeg(scans=[
                         (jpeg_sos(), data)]), chunk=7)
+
+    def test_webp_stream_verifier_accepts_simple_extended_and_animated_files(self):
+        simple_lossy = webp_doc(webp_chunk(b'VP8 ', vp8_payload(3, 2, tail=b'abcd', first_part=2)))
+        simple_lossless = webp_doc(webp_chunk(b'VP8L', vp8l_payload(5, 4, alpha=True, tail=b'z')))
+        for doc in (simple_lossy, simple_lossless):
+            for split in range(len(doc) + 1):
+                with self.subTest(split=split, length=len(doc)):
+                    check = stream_verifier(doc[:split], 'image/webp', len(doc))
+                    check(doc[split:], final=True)
+            check = stream_verifier(b'', 'image/webp', len(doc))
+            for byte in doc:
+                check(bytes([byte]))
+            check(b'', final=True)
+            verify_webp_stream(doc, chunk=1)
+        flags = 0x20 | 0x10 | 0x08 | 0x04
+        extended = webp_doc(
+            webp_chunk(b'VP8X', vp8x_payload(flags, 4, 2)),
+            webp_chunk(b'ICCP', b'profile'),
+            webp_chunk(b'ALPH', alph_payload(0, raw_len=8, pre=1, filt=3)),
+            webp_chunk(b'VP8 ', vp8_payload(4, 2, tail=b'qq', first_part=1)),
+            webp_chunk(b'EXIF', b'exif-data'),
+            webp_chunk(b'XMP ', b'xmp'),
+            webp_chunk(b'ZZZZ', b'unknown'),
+        )
+        for split in range(len(extended) + 1):
+            with self.subTest(extended_split=split):
+                check = stream_verifier(extended[:split], 'image/webp', len(extended))
+                check(extended[split:], final=True)
+        verify_webp_stream(extended, chunk=3)
+        vp8l_ext = webp_doc(
+            webp_chunk(b'VP8X', vp8x_payload(0x10, 2, 2)),
+            webp_chunk(b'ALPH', alph_payload(1, extra=b'xy')),
+            webp_chunk(b'VP8L', vp8l_payload(2, 2, alpha=True)),
+        )
+        verify_webp_stream(vp8l_ext, chunk=2)
+        anim = webp_doc(
+            webp_chunk(b'VP8X', vp8x_payload(0x20 | 0x10 | 0x08 | 0x02, 8, 6)),
+            webp_chunk(b'ICCP', b'icc'),
+            webp_chunk(b'ANIM', struct.pack('<IH', 0, 0)),
+            webp_chunk(b'ANMF', anmf_payload(0, 0, 4, 3, flags=0x03, data=(
+                webp_chunk(b'ALPH', alph_payload(0, raw_len=12)) +
+                webp_chunk(b'VP8 ', vp8_payload(4, 3, tail=b'f', first_part=0)) +
+                webp_chunk(b'JUNK', b'nested')))),
+            webp_chunk(b'ANMF', anmf_payload(2, 2, 4, 4, flags=0x02, data=(
+                webp_chunk(b'VP8L', vp8l_payload(4, 4, alpha=True, tail=b'g'))))),
+            webp_chunk(b'EXIF', b'e'),
+        )
+        for split in range(len(anim) + 1):
+            with self.subTest(anim_split=split):
+                check = stream_verifier(anim[:split], 'image/webp', len(anim))
+                check(anim[split:], final=True)
+        verify_webp_stream(anim, chunk=5)
+        verify_webp_stream(make_webp_simple('vp8', 16383, 4096), chunk=11)
+        verify_webp_stream(make_webp_simple('vp8l', 16384, 4096), chunk=11)
+        verify_webp_stream(webp_doc(
+            webp_chunk(b'VP8X', vp8x_payload(0, 16384, 4096)),
+            webp_chunk(b'VP8L', vp8l_payload(16384, 4096, tail=b''))), chunk=64)
+
+    def test_webp_stream_verifier_rejects_malformed_and_unsupported_files(self):
+        base = make_webp_simple()
+        with self.assertRaisesRegex(ValueError, 'RIFF size does not match'):
+            verify_webp_stream(base + b'\x00', chunk=7)
+        with self.assertRaisesRegex(ValueError, 'RIFF size is invalid'):
+            verify_webp_stream(b'RIFF' + struct.pack('<I', 13) + b'WEBP' + b'x' * 9, chunk=7)
+        check = stream_verifier(base[:-1], 'image/webp', len(base))
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            check(b'', final=True)
+        check = stream_verifier(b'RIFF\x10', 'image/webp', 20)
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            check(b'', final=True)
+        with self.assertRaisesRegex(ValueError, 'unsupported first chunk'):
+            verify_webp_stream(webp_doc(webp_chunk(b'JUNK', b'x')), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'simple format contains trailing data or extra chunks'):
+            verify_webp_stream(webp_doc(webp_chunk(b'VP8 ', vp8_payload()),
+                                        webp_chunk(b'EXIF', b'x')), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'image chunk is too short'):
+            verify_webp_stream(webp_doc(webp_chunk(b'VP8 ', b'12345')), chunk=7)
+        for payload in (vp8x_payload(0)[:9], vp8x_payload(0) + b'x'):
+            with self.subTest(payload_len=len(payload)):
+                with self.assertRaisesRegex(ValueError, 'VP8X chunk has an invalid length'):
+                    verify_webp_stream(webp_doc(webp_chunk(b'VP8X', payload)), chunk=7)
+        for flags in (0x40, 0x01, 0x80):
+            with self.subTest(flags=flags):
+                with self.assertRaisesRegex(ValueError, 'VP8X reserved bits are set'):
+                    verify_webp_stream(webp_doc(
+                        webp_chunk(b'VP8X', vp8x_payload(flags))), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'VP8X reserved bytes are nonzero'):
+            verify_webp_stream(webp_doc(
+                webp_chunk(b'VP8X', vp8x_payload(0, reserved=b'\x00\x01\x00'))), chunk=7)
+        for width, height in [(16385, 1), (1, 16385), (16384, 4097)]:
+            with self.subTest(width=width, height=height):
+                with self.assertRaisesRegex(ValueError, 'dimensions are unsupported or too large'):
+                    verify_webp_stream(webp_doc(
+                        webp_chunk(b'VP8X', vp8x_payload(0, width, height))), chunk=7)
+        vp8l_chunk = webp_chunk(b'VP8L', vp8l_payload(2, 2))
+        for flags, chunks, message in [
+            (0x20, [vp8l_chunk], 'missing its ICCP chunk'),
+            (0x08, [vp8l_chunk], 'missing its EXIF chunk'),
+            (0x04, [vp8l_chunk], 'missing its XMP chunk'),
+            (0x02, [], 'animated image is missing ANIM'),
+            (0, [webp_chunk(b'ICCP', b'i'), vp8l_chunk], 'ICCP without the ICC flag'),
+            (0, [webp_chunk(b'EXIF', b'e'), vp8l_chunk], 'EXIF without the EXIF flag'),
+            (0, [webp_chunk(b'XMP ', b'x'), vp8l_chunk], 'XMP without the XMP flag'),
+            (0, [webp_chunk(b'ANIM', struct.pack('<IH', 0, 0)), vp8l_chunk],
+             'ANIM without the animation flag'),
+        ]:
+            with self.subTest(flags=flags, chunks=len(chunks)):
+                with self.assertRaisesRegex(ValueError, message):
+                    verify_webp_stream(make_webp_extended(flags, 2, 2, chunks), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ANIM chunk has an invalid length'):
+            verify_webp_stream(make_webp_extended(
+                0x02, 2, 2, [webp_chunk(b'ANIM', b'12345')]), chunk=7)
+        anim = webp_chunk(b'ANIM', struct.pack('<IH', 0, 0))
+        with self.assertRaisesRegex(ValueError, 'animated image contains no frames'):
+            verify_webp_stream(make_webp_extended(0x02, 2, 2, [anim]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ANMF without the animation flag'):
+            verify_webp_stream(make_webp_extended(
+                0, 2, 2, [webp_chunk(b'ANMF', anmf_payload(data=vp8l_chunk))]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ANMF chunk appears before ANIM'):
+            verify_webp_stream(make_webp_extended(
+                0x02, 2, 2, [webp_chunk(b'ANMF', anmf_payload(data=vp8l_chunk))]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'multiple ANIM chunks'):
+            verify_webp_stream(make_webp_extended(0x02, 2, 2, [anim, anim]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'multiple ICCP chunks'):
+            verify_webp_stream(make_webp_extended(
+                0x20, 2, 2, [webp_chunk(b'ICCP', b'a'), webp_chunk(b'ICCP', b'b'),
+                             vp8l_chunk]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ICCP chunk appears after image data'):
+            verify_webp_stream(make_webp_extended(
+                0x20, 2, 2, [vp8l_chunk, webp_chunk(b'ICCP', b'a')]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'multiple EXIF chunks'):
+            verify_webp_stream(make_webp_extended(
+                0x08, 2, 2, [vp8l_chunk, webp_chunk(b'EXIF', b'a'),
+                             webp_chunk(b'EXIF', b'b')]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'multiple XMP chunks'):
+            verify_webp_stream(make_webp_extended(
+                0x04, 2, 2, [vp8l_chunk, webp_chunk(b'XMP ', b'a'),
+                             webp_chunk(b'XMP ', b'b')]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ALPH without the alpha flag'):
+            verify_webp_stream(make_webp_extended(
+                0, 2, 2, [webp_chunk(b'ALPH', alph_payload(0, raw_len=4)), vp8l_chunk]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'multiple ALPH chunks'):
+            verify_webp_stream(make_webp_extended(
+                0x10, 2, 2, [webp_chunk(b'ALPH', alph_payload(0, raw_len=4)),
+                             webp_chunk(b'ALPH', alph_payload(0, raw_len=4)), vp8l_chunk]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ALPH chunk appears after image data'):
+            verify_webp_stream(make_webp_extended(
+                0x10, 2, 2, [vp8l_chunk, webp_chunk(b'ALPH', alph_payload(0, raw_len=4))]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ALPH chunk is too short'):
+            verify_webp_stream(make_webp_extended(
+                0x10, 2, 2, [webp_chunk(b'ALPH', b''), vp8l_chunk]), chunk=7)
+        for info_byte, message in [(0x40, 'ALPH reserved bits are set'),
+                                   (0x20, 'ALPH preprocessing is unsupported'),
+                                   (0x02, 'ALPH compression method is unsupported')]:
+            with self.subTest(info=info_byte):
+                with self.assertRaisesRegex(ValueError, message):
+                    verify_webp_stream(make_webp_extended(
+                        0x10, 2, 2, [webp_chunk(b'ALPH', bytes([info_byte]) + b'1234'),
+                                     vp8l_chunk]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ALPH raw data size does not match'):
+            verify_webp_stream(make_webp_extended(
+                0x10, 2, 2, [webp_chunk(b'ALPH', alph_payload(0, raw_len=3)),
+                             vp8l_chunk]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ALPH compressed data is empty'):
+            verify_webp_stream(make_webp_extended(
+                0x10, 2, 2, [webp_chunk(b'ALPH', alph_payload(1)),
+                             vp8l_chunk]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'animated image contains top-level image data'):
+            verify_webp_stream(make_webp_extended(0x02, 2, 2, [anim, vp8l_chunk]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'animated image contains top-level alpha data'):
+            verify_webp_stream(make_webp_extended(
+                0x12, 2, 2, [anim, webp_chunk(b'ALPH', alph_payload(0, raw_len=4)),
+                             vp8l_chunk]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'misplaced or duplicate VP8X chunk'):
+            verify_webp_stream(make_webp_extended(
+                0, 2, 2, [webp_chunk(b'VP8X', vp8x_payload(0)), vp8l_chunk]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'multiple image bitstreams'):
+            verify_webp_stream(make_webp_extended(0, 2, 2, [vp8l_chunk, vp8l_chunk]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'missing image data'):
+            verify_webp_stream(make_webp_extended(0, 2, 2, []), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'bitstream dimensions do not match'):
+            verify_webp_stream(make_webp_extended(
+                0, 3, 2, [webp_chunk(b'VP8L', vp8l_payload(2, 2))]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'bitstream dimensions do not match'):
+            verify_webp_stream(make_webp_extended(
+                0, 3, 2, [webp_chunk(b'VP8 ', vp8_payload(2, 2))]), chunk=7)
+        for payload, message in [
+            (vp8_payload(key_frame=False), 'not a key frame'),
+            (vp8_payload(start=b'\x9d\x01\x2b'), 'start code is invalid'),
+            (vp8_payload(width=0), 'dimensions are unsupported or too large'),
+            (vp8_payload(width=16384, height=4097), 'dimensions are unsupported or too large'),
+        ]:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    verify_webp_stream(webp_doc(webp_chunk(b'VP8 ', payload)), chunk=7)
+        bad_partition = bytearray(vp8_payload(tail=b'', first_part=0))
+        bad_partition[0] |= 0x20
+        with self.assertRaisesRegex(ValueError, 'partition size is invalid'):
+            verify_webp_stream(webp_doc(webp_chunk(b'VP8 ', bytes(bad_partition))), chunk=7)
+        for payload, message in [
+            (b'\x2e' + vp8l_payload()[:4] + b'x', 'signature is invalid'),
+            (vp8l_payload(version=1), 'version is unsupported'),
+            (vp8l_payload(16384, 16384), 'dimensions are unsupported or too large'),
+        ]:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    verify_webp_stream(webp_doc(webp_chunk(b'VP8L', payload)), chunk=7)
+        frame_vp8 = webp_chunk(b'VP8 ', vp8_payload(2, 2))
+        frame_vp8l = webp_chunk(b'VP8L', vp8l_payload(2, 2))
+        with self.assertRaisesRegex(ValueError, 'ANMF chunk has an invalid length'):
+            verify_webp_stream(make_webp_extended(
+                0x02, 2, 2, [anim, webp_chunk(b'ANMF', b'\x00' * 15)]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ANMF frame has no bitstream'):
+            verify_webp_stream(make_webp_extended(
+                0x02, 2, 2, [anim, webp_chunk(b'ANMF', anmf_payload())]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'unknown subchunk appears before its bitstream'):
+            verify_webp_stream(make_webp_extended(
+                0x02, 2, 2, [anim, webp_chunk(b'ANMF', anmf_payload(
+                    data=webp_chunk(b'JUNK', b'x')))]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ANMF frame has no bitstream'):
+            verify_webp_stream(make_webp_extended(
+                0x12, 2, 2, [anim, webp_chunk(b'ANMF', anmf_payload(
+                    data=webp_chunk(b'ALPH', alph_payload(0, raw_len=4))))]), chunk=7)
+        for x, y, width, height in [(2, 0, 4, 4), (0, 2, 4, 4), (0, 0, 5, 2)]:
+            with self.subTest(x=x, y=y, width=width, height=height):
+                with self.assertRaisesRegex(ValueError, 'ANMF frame is outside the canvas'):
+                    verify_webp_stream(make_webp_extended(
+                        0x02, 4, 4, [anim, webp_chunk(b'ANMF', anmf_payload(
+                            x, y, width, height, data=frame_vp8l))]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ANMF reserved bits are set'):
+            verify_webp_stream(make_webp_extended(
+                0x02, 2, 2, [anim, webp_chunk(b'ANMF', anmf_payload(
+                    flags=0x04, data=frame_vp8l))]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ANMF chunk extends beyond frame data'):
+            verify_webp_stream(make_webp_extended(
+                0x02, 2, 2, [anim, webp_chunk(b'ANMF', anmf_payload(
+                    data=b'VP8L' + struct.pack('<I', 100) + b'12345'))]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'truncated chunk header'):
+            verify_webp_stream(make_webp_extended(
+                0x02, 2, 2, [anim, webp_chunk(b'ANMF', anmf_payload(data=b'\x00\x01\x02'))]),
+                chunk=7)
+        odd_vp8l = vp8l_payload(2, 2, tail=b'')
+        self.assertEqual(len(odd_vp8l), 5)
+        bad_pad = b'VP8L' + struct.pack('<I', 5) + odd_vp8l + b'\x01'
+        with self.assertRaisesRegex(ValueError, 'ANMF chunk padding is not zero'):
+            verify_webp_stream(make_webp_extended(
+                0x02, 2, 2, [anim, webp_chunk(b'ANMF', anmf_payload(data=bad_pad))]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'bitstream dimensions do not match'):
+            verify_webp_stream(make_webp_extended(
+                0x02, 2, 2, [anim, webp_chunk(b'ANMF', anmf_payload(
+                    data=webp_chunk(b'VP8L', vp8l_payload(3, 2))))]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ALPH raw data size does not match'):
+            verify_webp_stream(make_webp_extended(
+                0x12, 2, 2, [anim, webp_chunk(b'ANMF', anmf_payload(data=(
+                    webp_chunk(b'ALPH', alph_payload(0, raw_len=3)) + frame_vp8l)))]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ANMF contains ALPH without the alpha flag'):
+            verify_webp_stream(make_webp_extended(
+                0x02, 2, 2, [anim, webp_chunk(b'ANMF', anmf_payload(data=(
+                    webp_chunk(b'ALPH', alph_payload(0, raw_len=4)) + frame_vp8l)))]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ANMF contains multiple ALPH chunks'):
+            verify_webp_stream(make_webp_extended(
+                0x12, 2, 2, [anim, webp_chunk(b'ANMF', anmf_payload(data=(
+                    webp_chunk(b'ALPH', alph_payload(0, raw_len=4)) +
+                    webp_chunk(b'ALPH', alph_payload(0, raw_len=4)) + frame_vp8l)))]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ANMF ALPH appears after its bitstream'):
+            verify_webp_stream(make_webp_extended(
+                0x12, 2, 2, [anim, webp_chunk(b'ANMF', anmf_payload(data=(
+                    frame_vp8l + webp_chunk(b'ALPH', alph_payload(0, raw_len=4)))))]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ANMF contains multiple bitstreams'):
+            verify_webp_stream(make_webp_extended(
+                0x02, 2, 2, [anim, webp_chunk(b'ANMF', anmf_payload(data=(
+                    frame_vp8l + frame_vp8l)))]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'ANMF contains an unsupported subchunk'):
+            verify_webp_stream(make_webp_extended(
+                0x02, 2, 2, [anim, webp_chunk(b'ANMF', anmf_payload(data=(
+                    frame_vp8l + webp_chunk(b'VP8X', vp8x_payload(0)))))]), chunk=7)
+        valid_anim = make_webp_extended(0x02, 4, 4, [
+            anim,
+            webp_chunk(b'ANMF', anmf_payload(0, 0, 2, 2, data=frame_vp8)),
+            webp_chunk(b'ANMF', anmf_payload(2, 0, 2, 2, data=frame_vp8l)),
+        ])
+        verify_webp_stream(valid_anim, chunk=9)
+        with patch('content.WEBP_MAX_FRAMES', 1):
+            with self.assertRaisesRegex(ValueError, 'too many animation frames'):
+                verify_webp_stream(valid_anim, chunk=7)
+        with patch('content.WEBP_MAX_CHUNKS', 2):
+            with self.assertRaisesRegex(ValueError, 'too many chunks'):
+                verify_webp_stream(make_webp_extended(
+                    0, 2, 2, [vp8l_chunk, webp_chunk(b'JUNK', b'x')]), chunk=7)
+        odd_doc = bytearray(make_webp_simple(tail=b'x'))
+        self.assertEqual(len(odd_doc[-1:]), 1)
+        odd_doc[-1] = 0x01
+        with self.assertRaisesRegex(ValueError, 'chunk padding is not zero'):
+            verify_webp_stream(bytes(odd_doc), chunk=7)
+        bad_size = b'WEBP' + b'VP8 ' + struct.pack('<I', 500) + b'1234567890'
+        with self.assertRaisesRegex(ValueError, 'chunk extends beyond the file'):
+            verify_webp_stream(b'RIFF' + struct.pack('<I', len(bad_size)) + bad_size, chunk=7)
+        trailing = make_webp_extended(0, 2, 2, [vp8l_chunk])
+        body = trailing[8:] + b'\x00\x00'
+        with self.assertRaisesRegex(ValueError, 'trailing data'):
+            verify_webp_stream(b'RIFF' + struct.pack('<I', len(body)) + body, chunk=7)
 
 
 if __name__ == '__main__':

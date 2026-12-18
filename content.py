@@ -1,6 +1,6 @@
 """Small, explicit file-signature gate for the direct-file relay.
 
-Checks container headers, JSON syntax, CSV structure and ZIP/OOXML/GZIP/TAR/PNG/GIF/JPEG
+Checks container headers, JSON syntax, CSV structure and ZIP/OOXML/GZIP/TAR/PNG/GIF/JPEG/WebP
 containers; not safety, semantics or malware status.
 """
 import codecs, re, struct, zlib
@@ -672,6 +672,487 @@ class JPEGStreamVerifier:
             if ss > se or se > 63 or ah > 13 or al > 13:
                 raise ValueError('JPEG response has invalid scan spectral parameters.')
             self.seen_sos = True
+
+
+WEBP_MAX_DIMENSION = 16384
+WEBP_MAX_PIXELS = 64 * 1024 * 1024
+WEBP_MAX_CHUNKS = 65536
+WEBP_MAX_FRAMES = 2048
+WEBP_FLAG_ICC = 0x20
+WEBP_FLAG_ALPHA = 0x10
+WEBP_FLAG_EXIF = 0x08
+WEBP_FLAG_XMP = 0x04
+WEBP_FLAG_ANIM = 0x02
+WEBP_KNOWN_CHUNKS = {b'VP8X', b'VP8 ', b'VP8L', b'ALPH', b'ICCP', b'ANIM',
+                     b'ANMF', b'EXIF', b'XMP '}
+
+
+class WebPStreamVerifier:
+    """Incremental RIFF/WebP container, bitstream-header and frame policy check.
+
+    Validates the RIFF size and chunk framing/padding, simple VP8/VP8L files,
+    extended VP8X feature flags and canvas bounds, ICCP/ANIM/EXIF/XMP ordering
+    and presence, ALPH headers and raw-data lengths, VP8 key-frame/VP8L
+    dimension headers, and animated ANMF frame bounds/subchunks. Compressed
+    image/alpha data is not decoded and pixels are not verified.
+    """
+    def __init__(self, total_size):
+        self.total_size = total_size
+        self.buf = bytearray()
+        self.consumed = 0
+        self.state = 'header'
+        self.done = False
+        self.started = False
+        self.format = None
+        self.flags = 0
+        self.canvas_w = 0
+        self.canvas_h = 0
+        self.chunk_count = 0
+        self.chunk_fourcc = None
+        self.chunk_size = 0
+        self.payload_remaining = 0
+        self.chunk_pad = 0
+        self.collect = bytearray()
+        self.collect_target = 0
+        self.seen_icc = False
+        self.seen_anim = False
+        self.seen_exif = False
+        self.seen_xmp = False
+        self.seen_alph = False
+        self.image_started = False
+        self.bitstreams = 0
+        self.frames = 0
+        self.anmf_w = 0
+        self.anmf_h = 0
+        self.anmf_seen_alph = False
+        self.anmf_seen_bitstream = False
+        self.inner_fourcc = None
+        self.inner_size = 0
+        self.inner_remaining = 0
+        self.inner_pad = 0
+        self.inner_target = 0
+        self.inner_kind = None
+        self.inner_collect = bytearray()
+
+    def feed(self, data, final=False):
+        if data:
+            if self.done:
+                raise ValueError('WebP response has trailing data.')
+            if self.consumed + len(self.buf) + len(data) > self.total_size:
+                raise ValueError('WebP response has trailing data or an unexpected length.')
+            self.buf.extend(data)
+        self._drain()
+        if final and not self.done:
+            raise ValueError('WebP response is incomplete.')
+
+    def _take(self, count):
+        data = bytes(self.buf[:count])
+        del self.buf[:count]
+        self.consumed += count
+        return data
+
+    def _drain(self):
+        while True:
+            state = self.state
+            if state == 'done':
+                if self.buf or self.consumed != self.total_size:
+                    raise ValueError('WebP response has trailing data or an unexpected length.')
+                return
+            if state == 'header':
+                if len(self.buf) < 12:
+                    return
+                raw = self._take(12)
+                if raw[:4] != b'RIFF' or raw[8:12] != b'WEBP':
+                    raise ValueError('WebP response has an invalid RIFF header.')
+                size = struct.unpack('<I', raw[4:8])[0]
+                if size != self.total_size - 8:
+                    raise ValueError('WebP response RIFF size does not match the file length.')
+                if size < 12 or size & 1:
+                    raise ValueError('WebP response RIFF size is invalid.')
+                self.state = 'chunk_header'
+                continue
+            if state == 'chunk_header':
+                if self.consumed == self.total_size:
+                    self._finalize()
+                    continue
+                if self.total_size - self.consumed < 8:
+                    raise ValueError('WebP response has trailing data.')
+                if len(self.buf) < 8:
+                    return
+                fourcc = self._take(4)
+                size = struct.unpack('<I', self._take(4))[0]
+                self._begin_chunk(fourcc, size)
+                continue
+            if state == 'payload':
+                if self.payload_remaining == 0:
+                    self.state = 'pad' if self.chunk_pad else 'finish'
+                    continue
+                if not self.buf:
+                    return
+                if len(self.collect) < self.collect_target:
+                    need = self.collect_target - len(self.collect)
+                    take = min(len(self.buf), self.payload_remaining, need)
+                    self.collect.extend(self._take(take))
+                    self.payload_remaining -= take
+                    continue
+                take = min(len(self.buf), self.payload_remaining)
+                self._take(take)
+                self.payload_remaining -= take
+                continue
+            if state == 'pad':
+                if not self.buf:
+                    return
+                if self._take(1) != b'\x00':
+                    raise ValueError('WebP response chunk padding is not zero.')
+                self.state = 'finish'
+                continue
+            if state == 'finish':
+                self._finish_chunk()
+                continue
+            if state == 'anmf_header':
+                if len(self.buf) < 16:
+                    return
+                self._take_anmf_header()
+                continue
+            if state == 'anmf_chunk_header':
+                if self.payload_remaining == 0:
+                    self._finish_anmf()
+                    self.state = 'pad' if self.chunk_pad else 'finish'
+                    continue
+                if self.payload_remaining < 8:
+                    raise ValueError('WebP response ANMF frame data ends with a truncated chunk header.')
+                if len(self.buf) < 8:
+                    return
+                raw = self._take(8)
+                self.payload_remaining -= 8
+                fourcc = raw[:4]
+                size = struct.unpack('<I', raw[4:])[0]
+                self._begin_inner_chunk(fourcc, size)
+                continue
+            if state == 'anmf_payload':
+                if self.inner_remaining == 0:
+                    self.state = 'anmf_pad' if self.inner_pad else 'anmf_chunk_finish'
+                    continue
+                if not self.buf:
+                    return
+                if len(self.inner_collect) < self.inner_target:
+                    need = self.inner_target - len(self.inner_collect)
+                    take = min(len(self.buf), self.inner_remaining, need)
+                    self.inner_collect.extend(self._take(take))
+                    self.inner_remaining -= take
+                    self.payload_remaining -= take
+                    continue
+                take = min(len(self.buf), self.inner_remaining)
+                self._take(take)
+                self.inner_remaining -= take
+                self.payload_remaining -= take
+                continue
+            if state == 'anmf_pad':
+                if self.payload_remaining < 1:
+                    raise ValueError('WebP response ANMF frame data ends before chunk padding.')
+                if not self.buf:
+                    return
+                if self._take(1) != b'\x00':
+                    raise ValueError('WebP response ANMF chunk padding is not zero.')
+                self.payload_remaining -= 1
+                self.state = 'anmf_chunk_finish'
+                continue
+            if state == 'anmf_chunk_finish':
+                self._finish_inner_chunk()
+                self.state = 'anmf_chunk_header'
+                continue
+            raise ValueError('WebP response has an invalid state.')
+
+    def _begin_chunk(self, fourcc, size):
+        if self.chunk_count >= WEBP_MAX_CHUNKS:
+            raise ValueError('WebP response contains too many chunks.')
+        self.chunk_count += 1
+        pad = size & 1
+        if size + pad > self.total_size - self.consumed:
+            raise ValueError('WebP response chunk extends beyond the file.')
+        self.chunk_fourcc = fourcc
+        self.chunk_size = size
+        self.payload_remaining = size
+        self.chunk_pad = pad
+        self.collect = bytearray()
+        self.collect_target = 0
+        if not self.started:
+            self.started = True
+            self._begin_first_chunk(fourcc, size)
+        elif self.format == 'simple':
+            raise ValueError('WebP response simple format contains trailing data or extra chunks.')
+        else:
+            self._begin_extended_chunk(fourcc, size)
+
+    def _begin_first_chunk(self, fourcc, size):
+        if fourcc == b'VP8X':
+            if size != 10:
+                raise ValueError('WebP response VP8X chunk has an invalid length.')
+            self.format = 'extended'
+            self.collect_target = 10
+            self.state = 'payload'
+            return
+        if fourcc not in (b'VP8 ', b'VP8L'):
+            raise ValueError('WebP response has an unsupported first chunk.')
+        self.format = 'simple'
+        need = 10 if fourcc == b'VP8 ' else 5
+        if size < need:
+            raise ValueError('WebP response image chunk is too short.')
+        self.collect_target = need
+        self.state = 'payload'
+
+    def _begin_extended_chunk(self, fourcc, size):
+        if fourcc in (b'VP8 ', b'VP8L'):
+            if self.flags & WEBP_FLAG_ANIM:
+                raise ValueError('WebP response animated image contains top-level image data.')
+            if self.bitstreams:
+                raise ValueError('WebP response contains multiple image bitstreams.')
+            need = 10 if fourcc == b'VP8 ' else 5
+            if size < need:
+                raise ValueError('WebP response image chunk is too short.')
+            self.bitstreams += 1
+            self.image_started = True
+            self.collect_target = need
+            self.state = 'payload'
+            return
+        if fourcc == b'ALPH':
+            if self.flags & WEBP_FLAG_ANIM:
+                raise ValueError('WebP response animated image contains top-level alpha data.')
+            if not (self.flags & WEBP_FLAG_ALPHA):
+                raise ValueError('WebP response contains ALPH without the alpha flag.')
+            if self.seen_alph:
+                raise ValueError('WebP response contains multiple ALPH chunks.')
+            if self.bitstreams:
+                raise ValueError('WebP response ALPH chunk appears after image data.')
+            if size < 1:
+                raise ValueError('WebP response ALPH chunk is too short.')
+            self.seen_alph = True
+            self.image_started = True
+            self.collect_target = 1
+            self.state = 'payload'
+            return
+        if fourcc == b'VP8X':
+            raise ValueError('WebP response contains a misplaced or duplicate VP8X chunk.')
+        if fourcc == b'ICCP':
+            if not (self.flags & WEBP_FLAG_ICC):
+                raise ValueError('WebP response contains ICCP without the ICC flag.')
+            if self.seen_icc:
+                raise ValueError('WebP response contains multiple ICCP chunks.')
+            if self.image_started:
+                raise ValueError('WebP response ICCP chunk appears after image data.')
+            self.seen_icc = True
+            self.state = 'payload'
+            return
+        if fourcc == b'ANIM':
+            if not (self.flags & WEBP_FLAG_ANIM):
+                raise ValueError('WebP response contains ANIM without the animation flag.')
+            if self.seen_anim:
+                raise ValueError('WebP response contains multiple ANIM chunks.')
+            if size != 6:
+                raise ValueError('WebP response ANIM chunk has an invalid length.')
+            if self.frames or self.image_started:
+                raise ValueError('WebP response ANIM chunk appears after image data.')
+            self.seen_anim = True
+            self.image_started = True
+            self.collect_target = 6
+            self.state = 'payload'
+            return
+        if fourcc == b'ANMF':
+            if not (self.flags & WEBP_FLAG_ANIM):
+                raise ValueError('WebP response contains ANMF without the animation flag.')
+            if not self.seen_anim:
+                raise ValueError('WebP response ANMF chunk appears before ANIM.')
+            if size < 16:
+                raise ValueError('WebP response ANMF chunk has an invalid length.')
+            if self.frames >= WEBP_MAX_FRAMES:
+                raise ValueError('WebP response contains too many animation frames.')
+            self.image_started = True
+            self.state = 'anmf_header'
+            return
+        if fourcc == b'EXIF':
+            if not (self.flags & WEBP_FLAG_EXIF):
+                raise ValueError('WebP response contains EXIF without the EXIF flag.')
+            if self.seen_exif:
+                raise ValueError('WebP response contains multiple EXIF chunks.')
+            self.seen_exif = True
+            self.state = 'payload'
+            return
+        if fourcc == b'XMP ':
+            if not (self.flags & WEBP_FLAG_XMP):
+                raise ValueError('WebP response contains XMP without the XMP flag.')
+            if self.seen_xmp:
+                raise ValueError('WebP response contains multiple XMP chunks.')
+            self.seen_xmp = True
+            self.state = 'payload'
+            return
+        self.state = 'payload'
+
+    def _finish_chunk(self):
+        fourcc = self.chunk_fourcc
+        if self.format == 'simple':
+            self._validate_bitstream(fourcc, bytes(self.collect), self.chunk_size)
+            if self.consumed != self.total_size:
+                raise ValueError('WebP response simple format contains trailing data or extra chunks.')
+            self.state = 'chunk_header'
+            return
+        if fourcc == b'VP8X':
+            self.flags, self.canvas_w, self.canvas_h = self._validate_vp8x(bytes(self.collect))
+        elif fourcc in (b'VP8 ', b'VP8L'):
+            self._validate_bitstream(fourcc, bytes(self.collect), self.chunk_size,
+                                     (self.canvas_w, self.canvas_h))
+        elif fourcc == b'ALPH':
+            self._validate_alph(bytes(self.collect), self.chunk_size, self.canvas_w, self.canvas_h)
+        self.state = 'chunk_header'
+
+    def _validate_vp8x(self, data):
+        if len(data) != 10:
+            raise ValueError('WebP response VP8X chunk has an invalid length.')
+        flags = data[0]
+        if flags & 0xc1:
+            raise ValueError('WebP response VP8X reserved bits are set.')
+        if any(data[1:4]):
+            raise ValueError('WebP response VP8X reserved bytes are nonzero.')
+        width = 1 + (data[4] | data[5] << 8 | data[6] << 16)
+        height = 1 + (data[7] | data[8] << 8 | data[9] << 16)
+        if (width > WEBP_MAX_DIMENSION or height > WEBP_MAX_DIMENSION or
+                width * height > WEBP_MAX_PIXELS):
+            raise ValueError('WebP response dimensions are unsupported or too large.')
+        return flags, width, height
+
+    def _validate_bitstream(self, fourcc, data, size, expected=None):
+        if fourcc == b'VP8 ':
+            tag = data[0] | data[1] << 8 | data[2] << 16
+            if tag & 1:
+                raise ValueError('WebP response VP8 bitstream is not a key frame.')
+            if data[3:6] != b'\x9d\x01\x2a':
+                raise ValueError('WebP response VP8 bitstream start code is invalid.')
+            width = struct.unpack('<H', data[6:8])[0] & 0x3fff
+            height = struct.unpack('<H', data[8:10])[0] & 0x3fff
+            if 10 + (tag >> 5) > size:
+                raise ValueError('WebP response VP8 bitstream partition size is invalid.')
+        else:
+            if data[0] != 0x2f:
+                raise ValueError('WebP response VP8L bitstream signature is invalid.')
+            bits = struct.unpack('<I', data[1:5])[0]
+            if bits >> 29:
+                raise ValueError('WebP response VP8L bitstream version is unsupported.')
+            width = (bits & 0x3fff) + 1
+            height = ((bits >> 14) & 0x3fff) + 1
+        if (width == 0 or height == 0 or width > WEBP_MAX_DIMENSION or
+                height > WEBP_MAX_DIMENSION or width * height > WEBP_MAX_PIXELS):
+            raise ValueError('WebP response dimensions are unsupported or too large.')
+        if expected is not None and (width, height) != expected:
+            raise ValueError('WebP response bitstream dimensions do not match its canvas or frame.')
+        return width, height
+
+    def _validate_alph(self, data, size, width, height):
+        info = data[0]
+        if info & 0xc0:
+            raise ValueError('WebP response ALPH reserved bits are set.')
+        if ((info >> 4) & 3) > 1:
+            raise ValueError('WebP response ALPH preprocessing is unsupported.')
+        method = info & 3
+        if method > 1:
+            raise ValueError('WebP response ALPH compression method is unsupported.')
+        if method == 0:
+            if size - 1 != width * height:
+                raise ValueError('WebP response ALPH raw data size does not match the image dimensions.')
+        elif size < 2:
+            raise ValueError('WebP response ALPH compressed data is empty.')
+
+    def _take_anmf_header(self):
+        raw = self._take(16)
+        self.payload_remaining -= 16
+        x = 2 * (raw[0] | raw[1] << 8 | raw[2] << 16)
+        y = 2 * (raw[3] | raw[4] << 8 | raw[5] << 16)
+        width = 1 + (raw[6] | raw[7] << 8 | raw[8] << 16)
+        height = 1 + (raw[9] | raw[10] << 8 | raw[11] << 16)
+        if raw[15] & 0xfc:
+            raise ValueError('WebP response ANMF reserved bits are set.')
+        if x + width > self.canvas_w or y + height > self.canvas_h:
+            raise ValueError('WebP response ANMF frame is outside the canvas.')
+        self.anmf_w = width
+        self.anmf_h = height
+        self.anmf_seen_alph = False
+        self.anmf_seen_bitstream = False
+        if self.payload_remaining == 0:
+            raise ValueError('WebP response ANMF frame has no bitstream.')
+        self.state = 'anmf_chunk_header'
+
+    def _begin_inner_chunk(self, fourcc, size):
+        pad = size & 1
+        if size + pad > self.payload_remaining:
+            raise ValueError('WebP response ANMF chunk extends beyond frame data.')
+        if self.chunk_count >= WEBP_MAX_CHUNKS:
+            raise ValueError('WebP response contains too many chunks.')
+        self.chunk_count += 1
+        self.inner_fourcc = fourcc
+        self.inner_size = size
+        self.inner_remaining = size
+        self.inner_pad = pad
+        self.inner_collect = bytearray()
+        if fourcc == b'ALPH':
+            if self.anmf_seen_alph:
+                raise ValueError('WebP response ANMF contains multiple ALPH chunks.')
+            if self.anmf_seen_bitstream:
+                raise ValueError('WebP response ANMF ALPH appears after its bitstream.')
+            if not (self.flags & WEBP_FLAG_ALPHA):
+                raise ValueError('WebP response ANMF contains ALPH without the alpha flag.')
+            if size < 1:
+                raise ValueError('WebP response ANMF ALPH chunk is too short.')
+            self.anmf_seen_alph = True
+            self.inner_kind = 'alph'
+            self.inner_target = 1
+        elif fourcc in (b'VP8 ', b'VP8L'):
+            if self.anmf_seen_bitstream:
+                raise ValueError('WebP response ANMF contains multiple bitstreams.')
+            need = 10 if fourcc == b'VP8 ' else 5
+            if size < need:
+                raise ValueError('WebP response ANMF bitstream chunk is too short.')
+            self.anmf_seen_bitstream = True
+            self.inner_kind = 'bitstream'
+            self.inner_target = need
+        elif fourcc in WEBP_KNOWN_CHUNKS:
+            raise ValueError('WebP response ANMF contains an unsupported subchunk.')
+        else:
+            if not self.anmf_seen_bitstream:
+                raise ValueError('WebP response ANMF unknown subchunk appears before its bitstream.')
+            self.inner_kind = 'unknown'
+            self.inner_target = 0
+        self.state = 'anmf_payload'
+
+    def _finish_inner_chunk(self):
+        if self.inner_kind == 'alph':
+            self._validate_alph(bytes(self.inner_collect), self.inner_size,
+                                self.anmf_w, self.anmf_h)
+        elif self.inner_kind == 'bitstream':
+            self._validate_bitstream(self.inner_fourcc, bytes(self.inner_collect),
+                                     self.inner_size, (self.anmf_w, self.anmf_h))
+
+    def _finish_anmf(self):
+        if not self.anmf_seen_bitstream:
+            raise ValueError('WebP response ANMF frame has no bitstream.')
+        self.frames += 1
+
+    def _finalize(self):
+        if not self.started:
+            raise ValueError('WebP response contains no image data.')
+        if self.format == 'extended':
+            if self.flags & WEBP_FLAG_ANIM:
+                if not self.seen_anim:
+                    raise ValueError('WebP response animated image is missing ANIM.')
+                if self.frames < 1:
+                    raise ValueError('WebP response animated image contains no frames.')
+            elif self.bitstreams != 1:
+                raise ValueError('WebP response is missing image data.')
+            if self.flags & WEBP_FLAG_ICC and not self.seen_icc:
+                raise ValueError('WebP response is missing its ICCP chunk.')
+            if self.flags & WEBP_FLAG_EXIF and not self.seen_exif:
+                raise ValueError('WebP response is missing its EXIF chunk.')
+            if self.flags & WEBP_FLAG_XMP and not self.seen_xmp:
+                raise ValueError('WebP response is missing its XMP chunk.')
+        self.state = 'done'
+        self.done = True
 
 
 def _tar_octal(field, label):
@@ -1697,7 +2178,7 @@ def text_stream_verifier(prefix, mime='text/plain'):
 
 
 def stream_verifier(prefix, mime, total_size):
-    """Continue whole-stream checks for text, ZIP/OOXML, GZIP, TAR and PNG responses."""
+    """Continue whole-stream checks for text, ZIP/OOXML, GZIP, TAR, PNG, GIF, JPEG and WebP responses."""
     if mime in TEXT_MIMES:
         return text_stream_verifier(prefix, mime)
     if mime in ZIP_MIMES:
@@ -1722,6 +2203,10 @@ def stream_verifier(prefix, mime, total_size):
         return check.feed
     if mime == 'image/jpeg':
         check = JPEGStreamVerifier(total_size)
+        check.feed(prefix)
+        return check.feed
+    if mime == 'image/webp':
+        check = WebPStreamVerifier(total_size)
         check.feed(prefix)
         return check.feed
     return None

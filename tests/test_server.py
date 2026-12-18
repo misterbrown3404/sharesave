@@ -39,6 +39,11 @@ def make_jpeg(payload=b'abc'):
     sof=seg(0xc0,b'\x08\x00\x02\x00\x02\x01\x01\x11\x00')
     sos=seg(0xda,b'\x01\x01\x00\x00\x3f\x00')
     return b'\xff\xd8'+dqt+dht+sof+sos+payload+b'\xff\xd9'
+def make_webp(payload=b'abc'):
+    vp8=(0x10).to_bytes(3,'little')+b'\x9d\x01\x2a'+struct.pack('<HH',2,2)+payload
+    chunk=b'VP8 '+struct.pack('<I',len(vp8))+vp8+(b'\x00' if len(vp8)&1 else b'')
+    body=b'WEBP'+chunk
+    return b'RIFF'+struct.pack('<I',len(body))+body
 class Tests(unittest.TestCase):
     def setUp(self):
         self.tempdir=tempfile.TemporaryDirectory()
@@ -594,6 +599,49 @@ class Tests(unittest.TestCase):
         with patch('server.source',return_value=(con,r,meta)):
             with self.assertRaises(Exception):
                 TestClient(server.app).post('/api/file',json={'url':'https://example.com/b.jpg'})
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_valid_webp_transfer_including_split_prefix(self):
+        small=make_webp()
+        con=MagicMock();r=MagicMock();r.read1.return_value=small
+        meta={'name':'a.webp','size':len(small),'host':'example.com','mime':'image/webp'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.webp'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,small)
+        self.assertEqual(res.headers['x-sharesave-mime'],'image/webp')
+        body=make_webp(bytes(range(256))*3)
+        self.assertGreater(len(body),512)
+        prefix,chunk=body[:512],body[512:]
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'b.webp','size':len(body),'host':'example.com','mime':'image/webp'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/b.webp'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,body)
+        self.assertEqual(res.headers['content-length'],str(len(body)))
+        con.close.assert_called()
+    def test_invalid_webp_prefix_rejected_before_headers(self):
+        body=make_webp()[:-1]
+        con=MagicMock();r=MagicMock();r.read1.return_value=body
+        meta={'name':'a.webp','size':len(body),'host':'example.com','mime':'image/webp'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.webp'})
+        self.assertEqual(res.status_code,422)
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_streamed_webp_failure_aborts_and_releases(self):
+        body=make_webp(bytes(range(256))*3+b'x')
+        self.assertGreater(len(body),512)
+        body=body[:-1]+b'X'
+        prefix,chunk=body[:512],body[512:]
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'b.webp','size':len(body),'host':'example.com','mime':'image/webp'}
+        with patch('server.source',return_value=(con,r,meta)):
+            with self.assertRaises(Exception):
+                TestClient(server.app).post('/api/file',json={'url':'https://example.com/b.webp'})
         con.close.assert_called()
         with server.quotas.transaction() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
