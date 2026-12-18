@@ -121,6 +121,110 @@ class ShortcutStoreTests(unittest.TestCase):
         self.assertEqual(row['error_status'], 422)
         self.assertEqual(self.store.get_job(job['id'], '203.0.113.99')[0], 'not_found')
 
+    def test_idempotency_and_progress_in_store(self):
+        first = self.store.create_job('203.0.113.5', 'https://example.com/a', 'hd', idempotency_key='key-1')
+        self.assertFalse(first['deduplicated'])
+        second = self.store.create_job('203.0.113.5', 'https://example.com/a', 'hd', idempotency_key='key-1')
+        self.assertTrue(second['deduplicated'])
+        self.assertEqual(second['id'], first['id'])
+        # Another peer with the same key is isolated.
+        other = self.store.create_job('203.0.113.6', 'https://example.com/a', 'hd', idempotency_key='key-1')
+        self.assertFalse(other['deduplicated'])
+        self.assertNotEqual(other['id'], first['id'])
+        found = self.store.find_active_by_key('203.0.113.5', 'key-1')
+        self.assertEqual(found['id'], first['id'])
+        self.assertIsNone(self.store.find_active_by_key('203.0.113.5', 'missing'))
+        self.assertIsNone(self.store.find_active_by_key('203.0.113.5', None))
+
+        # Progress is recorded only for active queued/processing jobs.
+        self.store.set_progress(first['id'], 128, 1024)
+        row = self.store.find_active_by_key('203.0.113.5', 'key-1')
+        self.assertEqual(row['staged_bytes'], 128)
+        self.assertEqual(row['stage_total'], 1024)
+        self.store.set_progress(first['id'], -5, 'bad')
+        self.assertEqual(self.store.find_active_by_key('203.0.113.5', 'key-1')['staged_bytes'], 128)
+        self.store.set_progress(first['id'], 50, None)
+        row = self.store.find_active_by_key('203.0.113.5', 'key-1')
+        self.assertEqual(row['staged_bytes'], 50)
+        self.assertIsNone(row['stage_total'])
+
+        # Failure clears the idempotency key so a retry may create a new job.
+        self.store.set_failed(first['id'], 422, 'extraction_failed', 'No media.')
+        self.assertIsNone(self.store.find_active_by_key('203.0.113.5', 'key-1'))
+        retried = self.store.create_job('203.0.113.5', 'https://example.com/a', 'hd', idempotency_key='key-1')
+        self.assertFalse(retried['deduplicated'])
+        self.assertNotEqual(retried['id'], first['id'])
+        self.assertEqual(retried['staged_bytes'], 0)
+        self.assertIsNone(retried['stage_total'])
+
+    def test_ready_job_is_deduplicated_then_reusable_after_delivery(self):
+        job = self.store.create_job('203.0.113.5', 'https://example.com/a', idempotency_key='key-ready')
+        path = self.store.new_job_dir(job['id'])
+        Path(path, 'payload').write_bytes(b'abc')
+        ready = self.store.set_ready(
+            job['id'], tempdir=path, name='a.txt', mime='text/plain', size=3,
+            kind='file', source='example.com', platform_label='example.com',
+            title='a.txt', format_id=None, ttl=600,
+        )
+        self.assertEqual(ready['staged_bytes'], 3)
+        self.assertEqual(ready['stage_total'], 3)
+        duplicate = self.store.create_job('203.0.113.5', 'https://example.com/a', idempotency_key='key-ready')
+        self.assertTrue(duplicate['deduplicated'])
+        self.assertEqual(duplicate['id'], job['id'])
+        self.assertEqual(self.store.find_active_by_key('203.0.113.5', 'key-ready')['state'], 'ready')
+        # Delivered jobs are no longer active, so the key can start a fresh job.
+        status, claimed = self.store.claim(ready['token'], '203.0.113.5')
+        self.assertEqual(status, 'ok')
+        self.store.mark_delivered(claimed['id'])
+        self.assertIsNone(self.store.find_active_by_key('203.0.113.5', 'key-ready'))
+        fresh = self.store.create_job('203.0.113.5', 'https://example.com/a', idempotency_key='key-ready')
+        self.assertFalse(fresh['deduplicated'])
+        self.assertNotEqual(fresh['id'], job['id'])
+
+    def test_schema_migration_adds_new_columns_and_preserves_rows(self):
+        db_path = os.path.join(self.tempdir.name, 'legacy.sqlite3')
+        staging = os.path.join(self.tempdir.name, 'legacy-staging')
+        with sqlite3.connect(db_path) as db:
+            db.execute(
+                'CREATE TABLE shortcut_jobs ('
+                'id TEXT PRIMARY KEY, peer TEXT NOT NULL, state TEXT NOT NULL, '
+                'created REAL NOT NULL, updated REAL NOT NULL, expires REAL NOT NULL, '
+                'ttl REAL NOT NULL DEFAULT 600, url TEXT, format_id TEXT, kind TEXT, '
+                'source TEXT, platform_label TEXT, title TEXT, name TEXT, mime TEXT, '
+                'size INTEGER, tempdir TEXT, token TEXT UNIQUE, error_status INTEGER, '
+                'error_code TEXT, error_message TEXT, error_retry_after INTEGER)'
+            )
+            db.execute(
+                "INSERT INTO shortcut_jobs (id, peer, state, created, updated, expires, ttl, url) "
+                "VALUES ('legacy-1', '203.0.113.5', 'processing', 1, 1, ?, 600, 'https://example.com/x')",
+                (time.time() + 600,),
+            )
+        migrated = shortcuts.ShortcutStore(db_path, staging)
+        with migrated.transaction() as db:
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(shortcut_jobs)').fetchall()}
+            indexes = {row['name'] for row in db.execute('PRAGMA index_list(shortcut_jobs)').fetchall()}
+            row = db.execute("SELECT * FROM shortcut_jobs WHERE id='legacy-1'").fetchone()
+        for column in ('idempotency_key', 'staged_bytes', 'stage_total'):
+            self.assertIn(column, columns)
+        self.assertIn('shortcut_jobs_idempotency', indexes)
+        self.assertEqual(row['staged_bytes'], 0)
+        migrated.set_progress('legacy-1', 12, 24)
+        with migrated.transaction() as db:
+            row = db.execute("SELECT staged_bytes, stage_total FROM shortcut_jobs WHERE id='legacy-1'").fetchone()
+        self.assertEqual((row['staged_bytes'], row['stage_total']), (12, 24))
+
+    def test_expired_job_frees_idempotency_key(self):
+        job = self.store.create_job('203.0.113.5', 'https://example.com/a', idempotency_key='key-exp')
+        with self.store.transaction() as db:
+            db.execute('UPDATE shortcut_jobs SET expires=? WHERE id=?', (time.time() - 1, job['id']))
+        self.assertIsNone(self.store.find_active_by_key('203.0.113.5', 'key-exp'))
+        fresh = self.store.create_job('203.0.113.5', 'https://example.com/a', idempotency_key='key-exp')
+        self.assertFalse(fresh['deduplicated'])
+        self.assertNotEqual(fresh['id'], job['id'])
+        with self.store.transaction() as db:
+            expired = db.execute('SELECT state FROM shortcut_jobs WHERE id=?', (job['id'],)).fetchone()
+        self.assertEqual(expired['state'], 'expired')
+
     def test_recover_clears_interrupted_jobs_and_orphans(self):
         interrupted = self.store.create_job('203.0.113.5', 'https://example.com/x', state='processing')
         path = self.store.new_job_dir(interrupted['id'])
@@ -410,6 +514,21 @@ class ShortcutApiTests(unittest.TestCase):
         self.assertEqual(malformed.status_code, 422)
         self.assertEqual(malformed.json()['error']['code'], 'invalid_request')
         self.assertEqual(malformed.json()['error']['message'], 'Invalid JSON request body.')
+        invalid_fields = [
+            {'url': 'https://example.com/a', 'prefer': '4k'},
+            {'url': 'https://example.com/a', 'resolution': '4k'},
+            {'url': 'https://example.com/a', 'format': 'exe'},
+            {'url': 'https://example.com/a', 'idempotency_key': ''},
+            {'url': 'https://example.com/a', 'idempotency_key': 'bad key!'},
+            {'url': 'https://example.com/a', 'idempotency_key': 'x' * 65},
+            {'url': 'https://example.com/a', 'async': 'maybe'},
+        ]
+        for payload in invalid_fields:
+            with self.subTest(payload=payload):
+                result = client.post('/api/shortcut/download', json=payload)
+                self.assertEqual(result.status_code, 422, result.text)
+                self.assertFalse(result.json()['ok'])
+                self.assertEqual(result.json()['error']['code'], 'invalid_request')
         self.assertEqual(self.lease_count(), 0)
 
     def test_resolver_and_http_error_mappings(self):
@@ -488,6 +607,158 @@ class ShortcutApiTests(unittest.TestCase):
         resolve.assert_not_called()
         self.assertEqual(self.staged_dirs(), [])
         self.assertEqual(self.lease_count(), 0)
+
+    def test_preferences_select_listed_media_format(self):
+        formats = [
+            {'id': 'hd', 'name': 'clip.mp4', 'mime': 'video/mp4', 'ext': 'mp4', 'label': '1080p MP4',
+             'height': 1080, 'width': 1920, 'filesize': 1000, 'has_video': True, 'has_audio': True,
+             'requires_merge': False, 'kind': 'video'},
+            {'id': 'sd', 'name': 'clip.webm', 'mime': 'video/webm', 'ext': 'webm', 'label': '720p WebM',
+             'height': 720, 'width': 1280, 'filesize': 800, 'has_video': True, 'has_audio': True,
+             'requires_merge': False, 'kind': 'video'},
+            {'id': 'audio', 'name': 'track.m4a', 'mime': 'audio/mp4', 'ext': 'm4a', 'label': 'Audio M4A',
+             'height': None, 'width': None, 'filesize': 400, 'has_video': False, 'has_audio': True,
+             'requires_merge': False, 'kind': 'audio'},
+        ]
+        info = {
+            'kind': 'media', 'platform': 'soundcloud', 'platform_label': 'SoundCloud',
+            'title': 'Track', 'selected': 'hd', 'formats': formats,
+        }
+        payloads = {
+            'hd': ('clip.mp4', 'video/mp4', b'\x00\x00\x00\x18ftypmp42' + b'\x00' * 8),
+            'sd': ('clip.webm', 'video/webm', b'\x1a\x45\xdf\xa3' + b'\x00' * 20),
+            'audio': ('track.m4a', 'audio/mp4', b'\x00\x00\x00\x18ftypM4A ' + b'\x00' * 8),
+        }
+        selectors = []
+
+        def fake_download(url, selector, deadline, proxy, platform=None):
+            selectors.append(selector)
+            name, mime, body = payloads[selector]
+            tempbase = Path(tempfile.mkdtemp(dir=self.tempdir.name))
+            path = tempbase / ('download.' + name.rsplit('.', 1)[1])
+            path.write_bytes(body)
+            return {'path': str(path), 'tempdir': str(tempbase), 'ext': name.rsplit('.', 1)[1],
+                    'size': len(body), 'mime': mime, 'name': name}
+
+        cases = [
+            ({'resolution': '720'}, 'sd', 'video/webm', 'photos'),
+            ({'prefer': 'audio'}, 'audio', 'audio/mp4', 'files'),
+            ({'format': 'webm'}, 'sd', 'video/webm', 'photos'),
+            ({'resolution': '480'}, 'sd', 'video/webm', 'photos'),
+            ({'format_id': 'hd', 'resolution': '720'}, 'hd', 'video/mp4', 'photos'),
+        ]
+        with patch('server.resolve_url', return_value=info), \
+                patch('server.ytdlp.download', side_effect=fake_download):
+            for index, (extra, selector, mime, target) in enumerate(cases):
+                with self.subTest(extra=extra):
+                    client = self.client(f'203.0.114.{10 + index}')
+                    body = dict({'url': 'https://soundcloud.com/artist/track'}, **extra)
+                    result = client.post('/api/shortcut/download', json=body)
+                    self.assertEqual(result.status_code, 200, result.text)
+                    data = result.json()
+                    self.assertEqual(data['format_id'], selector)
+                    self.assertEqual(data['mime_type'], mime)
+                    self.assertEqual(data['save_to'], target)
+                    path = urlsplit(data['download_url']).path
+                    download = client.get(path)
+                    self.assertEqual(download.status_code, 200)
+                    self.assertEqual(download.content, payloads[selector][2])
+        self.assertEqual(selectors, ['sd', 'audio', 'sd', 'sd', 'hd'])
+        self.assertEqual(self.staged_dirs(), [])
+        self.assertEqual(self.lease_count(), 0)
+
+    def test_idempotency_duplicate_sync_async_and_ready_reuse(self):
+        peer = '203.0.113.5'
+        client = self.client(peer)
+        job = self.store.create_job(peer, 'https://example.com/a.txt', state='processing', idempotency_key='dup-key')
+        duplicate = client.post('/api/shortcut/download', json={
+            'url': 'https://example.com/a.txt', 'idempotency_key': 'dup-key',
+        })
+        self.assertEqual(duplicate.status_code, 409, duplicate.text)
+        self.assertEqual(duplicate.json()['error']['code'], 'duplicate_in_progress')
+        self.assertEqual(duplicate.json()['job_id'], job['id'])
+        self.assertEqual(duplicate.headers.get('retry-after'), '2')
+
+        pending = client.post('/api/shortcut/download', json={
+            'url': 'https://example.com/a.txt', 'async': True, 'idempotency_key': 'dup-key',
+        })
+        self.assertEqual(pending.status_code, 202, pending.text)
+        body = pending.json()
+        self.assertEqual(body['status'], 'processing')
+        self.assertEqual(body['job_id'], job['id'])
+        self.assertEqual(body['progress'], {'phase': 'staging', 'staged_bytes': 0, 'total_bytes': None})
+        self.store.set_progress(job['id'], 128, 1024)
+        pending = client.post('/api/shortcut/download', json={
+            'url': 'https://example.com/a.txt', 'async': True, 'idempotency_key': 'dup-key',
+        })
+        self.assertEqual(pending.status_code, 202)
+        self.assertEqual(pending.json()['progress'], {'phase': 'staging', 'staged_bytes': 128, 'total_bytes': 1024})
+
+        path = self.store.new_job_dir(job['id'])
+        (Path(path) / 'payload').write_bytes(b'abc')
+        ready = self.store.set_ready(
+            job['id'], tempdir=path, name='a.txt', mime='text/plain', size=3,
+            kind='file', source='example.com', platform_label='example.com',
+            title='a.txt', format_id=None, ttl=600,
+        )
+        async_ready = client.post('/api/shortcut/download', json={
+            'url': 'https://example.com/a.txt', 'async': True, 'idempotency_key': 'dup-key',
+        })
+        self.assertEqual(async_ready.status_code, 200, async_ready.text)
+        self.assertEqual(async_ready.json()['job_id'], job['id'])
+        self.assertEqual(async_ready.json()['status'], 'ready')
+        sync_ready = client.post('/api/shortcut/download', json={
+            'url': 'https://example.com/a.txt', 'idempotency_key': 'dup-key',
+        })
+        self.assertEqual(sync_ready.status_code, 200, sync_ready.text)
+        self.assertEqual(sync_ready.json()['download_url'], async_ready.json()['download_url'])
+        download = client.get(urlsplit(sync_ready.json()['download_url']).path)
+        self.assertEqual(download.content, b'abc')
+
+        # Another peer cannot observe the idempotency key.
+        self.assertIsNone(self.store.find_active_by_key('203.0.113.6', 'dup-key'))
+
+    def test_failed_idempotent_job_allows_retry_with_same_key(self):
+        client = self.client('203.0.113.5')
+        with patch('server.resolve_url', side_effect=resolver.ExtractionError('login_required', 'Sign in to view this source.')):
+            failed = client.post('/api/shortcut/download', json={
+                'url': 'https://example.com/watch?v=1', 'idempotency_key': 'retry-key',
+            })
+        self.assertEqual(failed.status_code, 422)
+        first_id = failed.json()['job_id']
+        self.assertIsNone(self.store.find_active_by_key('203.0.113.5', 'retry-key'))
+        body = b'abc'
+        meta = {'name': 'a.txt', 'size': 3, 'host': 'example.com', 'mime': 'text/plain'}
+        con, response = self.source_pair(body)
+        with patch('server.resolve_url', return_value={'kind': 'file', **meta}), \
+                patch('server.source', return_value=(con, response, meta)):
+            retried = client.post('/api/shortcut/download', json={
+                'url': 'https://example.com/a.txt', 'idempotency_key': 'retry-key',
+            })
+        self.assertEqual(retried.status_code, 200, retried.text)
+        self.assertNotEqual(retried.json()['job_id'], first_id)
+        self.assertEqual(retried.json()['status'], 'ready')
+        self.assertEqual(client.get(urlsplit(retried.json()['download_url']).path).content, body)
+        self.assertEqual(self.lease_count(), 0)
+
+    def test_direct_staging_reports_byte_progress(self):
+        body = b'a' * 600
+        meta = {'name': 'a.txt', 'size': len(body), 'host': 'example.com', 'mime': 'text/plain'}
+        con, response = self.source_pair(body)
+        job_dir = tempfile.mkdtemp(dir=self.tempdir.name)
+        calls = []
+        with patch('server.source', return_value=(con, response, meta)):
+            result = server.stage_direct(
+                'https://example.com/a.txt', time.monotonic() + 5, job_dir,
+                progress=lambda written, total: calls.append((written, total)),
+            )
+        self.assertEqual(result['size'], len(body))
+        self.assertEqual(Path(job_dir, 'payload').read_bytes(), body)
+        self.assertTrue(calls)
+        self.assertEqual(calls[-1], (len(body), len(body)))
+        self.assertTrue(all(total == len(body) for _, total in calls))
+        self.assertEqual([written for written, _ in calls], sorted(written for written, _ in calls))
+        self.assertIn((512, len(body)), calls)
 
     def test_async_job_reaches_ready_then_single_use_download(self):
         body = b'abc'
@@ -599,6 +870,18 @@ class IosPageTests(unittest.TestCase):
         self.assertEqual(data['link_ttl_seconds'], 600)
         self.assertEqual(data['save_targets'], ['photos', 'files'])
         self.assertIn('cannot be verified', data['note'])
+        self.assertEqual(data['recommended_mode'], 'async')
+        self.assertEqual(data['poll_after_ms'], 2000)
+        self.assertEqual(data['max_poll_attempts'], 30)
+        self.assertEqual(data['prefer_options'], ['best', 'compact', 'audio'])
+        self.assertEqual(data['resolution_options'], ['best', '1080', '720', '480', 'compact', 'audio'])
+        self.assertEqual(data['format_options'], ['auto', 'mp4', 'webm', 'm4a', 'mp3', 'ogg'])
+        self.assertTrue(data['format_id_supported'])
+        self.assertTrue(data['idempotency_key_supported'])
+        self.assertTrue(data['staging_progress_supported'])
+        for field in ('ok', 'status', 'job_id', 'status_url', 'filename', 'mime_type', 'size',
+                      'download_url', 'expires_at', 'expires_in', 'save_to', 'progress', 'verification'):
+            self.assertIn(field, data['response_fields'])
         self.assertEqual(result.headers['cache-control'], 'no-store')
         self.assertEqual(result.headers['x-content-type-options'], 'nosniff')
 
@@ -632,6 +915,20 @@ class IosPageTests(unittest.TestCase):
         self.assertIn('Show in Share Sheet', html)
         self.assertIn('Troubleshooting', html)
         self.assertIn('cannot verify', html.lower())
+        self.assertIn('async', html)
+        self.assertIn('idempotency_key', html)
+        self.assertIn('Show Notification', html)
+        self.assertIn('status_url', html)
+        self.assertIn('progress', html)
+        self.assertIn('Dynamic Island', html)
+        self.assertIn('does not support Dynamic Island', html)
+        self.assertIn('Save to Photo Album', html)
+        self.assertIn('Save File', html)
+        self.assertIn('showSaveFilePicker', client.get('/app.js').text)
+        shell = client.get('/sw.js').text
+        for module in ('/download-core.js', '/settings.js'):
+            self.assertIn(module, shell)
+            self.assertEqual(client.get(module).status_code, 200)
         self.assertIn("default-src 'self'", page.headers['content-security-policy'])
         self.assertEqual(page.headers['x-frame-options'], 'DENY')
         self.assertEqual(page.headers['referrer-policy'], 'no-referrer')

@@ -428,3 +428,113 @@ def normalize_metadata(data, ffmpeg_available=False, platform='generic'):
 
 def classify_extractor_error(stderr):
     return error_for_stderr(stderr)
+
+
+def select_preferred_format(formats, prefer=None, selected=None, resolution=None, format=None):
+    """Select one of the already-listed server formats for shortcut clients.
+
+    `resolution` accepts best, 1080, 720, 480, compact or audio; `format`
+    accepts auto, mp4, webm, m4a, mp3, ogg or related listed extensions.
+    `prefer` (best/compact/audio) remains supported for older clients. The
+    function never invents a format: when a preference has no matching listed
+    choice it falls back transparently to the closest listed option.
+    """
+    if not isinstance(formats, list):
+        return None
+    choices = [choice for choice in formats if isinstance(choice, dict) and choice.get('id')]
+    if not choices:
+        return None
+    allowed_resolutions = ('best', '1080', '720', '480', 'compact', 'audio')
+    preferred_resolution = str(resolution).lower() if resolution is not None else None
+    if preferred_resolution not in allowed_resolutions:
+        preferred_resolution = prefer if prefer in ('best', 'compact', 'audio') else 'best'
+    wanted_format = str(format or 'auto').lower()
+    if wanted_format not in ('auto', 'mp4', 'webm', 'm4a', 'mp3', 'ogg', 'oga', 'mov', 'wav', 'flac'):
+        wanted_format = 'auto'
+    def matches_format(choice):
+        ext = str(choice.get('ext') or '').lower()
+        if wanted_format == 'auto':
+            return True
+        if wanted_format == 'mp4':
+            return ext in ('mp4', 'm4v', 'mov')
+        return ext == wanted_format
+    def score(choice):
+        kind_rank = {'video': 3, 'merged': 2, 'audio': 1}
+        height = choice.get('height')
+        width = choice.get('width')
+        filesize = choice.get('filesize')
+        return (
+            kind_rank.get(choice.get('kind'), 0),
+            height if isinstance(height, (int, float)) and not isinstance(height, bool) else 0,
+            width if isinstance(width, (int, float)) and not isinstance(width, bool) else 0,
+            choice.get('quality') if isinstance(choice.get('quality'), (int, float)) and not isinstance(choice.get('quality'), bool) else -999.0,
+            filesize if isinstance(filesize, (int, float)) and not isinstance(filesize, bool) else 0,
+            str(choice.get('id')),
+        )
+    def positive_number(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+    if preferred_resolution == 'audio':
+        pool = [choice for choice in choices
+                if choice.get('kind') == 'audio'
+                or (choice.get('kind') not in ('video', 'merged')
+                    and choice.get('has_video') is False and choice.get('has_audio') is True)]
+        if not pool:
+            pool = choices[:]
+        if wanted_format not in ('auto', 'audio'):
+            matching = [choice for choice in pool if matches_format(choice)]
+            if matching:
+                pool = matching
+        return pool[0]
+
+    pool = choices[:]
+    if preferred_resolution in ('1080', '720', '480'):
+        video_pool = [choice for choice in pool
+                      if choice.get('kind') in ('video', 'merged')
+                      or positive_number(choice.get('height'))]
+        if video_pool:
+            pool = video_pool
+        cap = int(preferred_resolution)
+        capped = [choice for choice in pool
+                  if isinstance(choice.get('height'), (int, float))
+                  and not isinstance(choice.get('height'), bool)
+                  and 0 < choice.get('height') <= cap]
+        if capped:
+            pool = capped
+        else:
+            # No listed choice is at or below the cap: use the smallest listed
+            # height rather than jumping to the largest file.
+            pool = sorted(pool, key=lambda choice: (
+                choice.get('height') if isinstance(choice.get('height'), (int, float)) and not isinstance(choice.get('height'), bool) else 0,
+                choice.get('width') if isinstance(choice.get('width'), (int, float)) and not isinstance(choice.get('width'), bool) else 0,
+                choice.get('filesize') if positive_number(choice.get('filesize')) else float('inf'),
+                str(choice.get('id')),
+            ))[:1]
+
+    if wanted_format != 'auto':
+        matching = [choice for choice in pool if matches_format(choice)]
+        if matching:
+            pool = matching
+
+    if preferred_resolution == 'compact':
+        known = [choice for choice in pool if positive_number(choice.get('filesize'))]
+        if known:
+            return min(known, key=lambda choice: (
+                choice['filesize'],
+                1 if choice.get('requires_merge') else 0,
+                choice.get('height') or 0,
+                str(choice.get('id')),
+            ))
+        return min(pool, key=lambda choice: (
+            choice.get('height') or 0,
+            choice.get('width') or 0,
+            choice.get('filesize') if isinstance(choice.get('filesize'), (int, float))
+            and not isinstance(choice.get('filesize'), bool) else float('inf'),
+            str(choice.get('id')),
+        ))
+
+    if selected:
+        match = next((choice for choice in pool if choice.get('id') == selected), None)
+        if match:
+            return match
+    return max(pool, key=score)

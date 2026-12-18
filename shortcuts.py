@@ -51,10 +51,23 @@ class ShortcutStore:
                 'ttl REAL NOT NULL DEFAULT 600, url TEXT, format_id TEXT, kind TEXT, '
                 'source TEXT, platform_label TEXT, title TEXT, name TEXT, mime TEXT, '
                 'size INTEGER, tempdir TEXT, token TEXT UNIQUE, error_status INTEGER, '
-                'error_code TEXT, error_message TEXT, error_retry_after INTEGER)'
+                'error_code TEXT, error_message TEXT, error_retry_after INTEGER, '
+                'idempotency_key TEXT, staged_bytes INTEGER NOT NULL DEFAULT 0, stage_total INTEGER)'
             )
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(shortcut_jobs)').fetchall()}
+            if 'idempotency_key' not in columns:
+                db.execute('ALTER TABLE shortcut_jobs ADD COLUMN idempotency_key TEXT')
+            if 'staged_bytes' not in columns:
+                db.execute('ALTER TABLE shortcut_jobs ADD COLUMN staged_bytes INTEGER NOT NULL DEFAULT 0')
+            if 'stage_total' not in columns:
+                db.execute('ALTER TABLE shortcut_jobs ADD COLUMN stage_total INTEGER')
             db.execute('CREATE INDEX IF NOT EXISTS shortcut_jobs_expires ON shortcut_jobs (expires)')
             db.execute('CREATE INDEX IF NOT EXISTS shortcut_jobs_peer ON shortcut_jobs (peer)')
+            db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS shortcut_jobs_idempotency "
+                "ON shortcut_jobs (peer, idempotency_key) WHERE idempotency_key IS NOT NULL "
+                "AND state IN ('queued', 'processing', 'ready')"
+            )
         try:
             os.chmod(self.root, 0o700)
             os.chmod(self.db_path, 0o600)
@@ -101,33 +114,60 @@ class ShortcutStore:
         removed = []
         with self.transaction() as db:
             expired = db.execute(
-                'SELECT id, tempdir, state FROM shortcut_jobs '
-                'WHERE expires < ? AND tempdir IS NOT NULL', (now,)
+                "SELECT id, tempdir FROM shortcut_jobs "
+                "WHERE expires < ? AND state IN ('queued', 'processing', 'ready')", (now,)
             ).fetchall()
             for row in expired:
-                removed.append(row['tempdir'])
+                if row['tempdir']:
+                    removed.append(row['tempdir'])
                 db.execute(
-                    "UPDATE shortcut_jobs SET tempdir=NULL, updated=?, "
-                    "state=CASE WHEN state='delivered' THEN 'delivered' ELSE 'expired' END "
+                    "UPDATE shortcut_jobs SET tempdir=NULL, url=NULL, updated=?, state='expired' "
                     'WHERE id=?', (now, row['id'])
                 )
             db.execute('DELETE FROM shortcut_jobs WHERE expires < ?', (now - TOMBSTONE_GRACE,))
         for path in removed:
             self._safe_remove(path)
 
-    def create_job(self, peer, url, format_id=None, state='queued'):
+    def create_job(self, peer, url, format_id=None, state='queued', idempotency_key=None):
         self.purge()
         now = time.time()
         job_id = secrets.token_urlsafe(24)
-        with self.transaction() as db:
-            db.execute(
-                'INSERT INTO shortcut_jobs '
-                '(id, peer, state, created, updated, expires, ttl, url, format_id) '
-                'VALUES (?,?,?,?,?,?,?,?,?)',
-                (job_id, peer, state, now, now, now + PENDING_TTL, DEFAULT_LINK_TTL, url, format_id)
-            )
-            row = db.execute('SELECT * FROM shortcut_jobs WHERE id=?', (job_id,)).fetchone()
-        return self._row(row)
+        duplicate = None
+        try:
+            with self.transaction() as db:
+                if idempotency_key:
+                    existing = db.execute(
+                        "SELECT * FROM shortcut_jobs WHERE peer=? AND idempotency_key=? "
+                        "AND state IN ('queued','processing','ready') AND expires>=?",
+                        (peer, idempotency_key, now)
+                    ).fetchone()
+                    if existing:
+                        duplicate = self._row(existing)
+                if duplicate is None:
+                    db.execute(
+                        'INSERT INTO shortcut_jobs '
+                        '(id, peer, state, created, updated, expires, ttl, url, format_id, idempotency_key) '
+                        'VALUES (?,?,?,?,?,?,?,?,?,?)',
+                        (job_id, peer, state, now, now, now + PENDING_TTL, DEFAULT_LINK_TTL,
+                         url, format_id, idempotency_key)
+                    )
+                    row = db.execute('SELECT * FROM shortcut_jobs WHERE id=?', (job_id,)).fetchone()
+                    duplicate = self._row(row)
+        except sqlite3.IntegrityError:
+            if not idempotency_key:
+                raise
+            with self.transaction() as db:
+                existing = db.execute(
+                    "SELECT * FROM shortcut_jobs WHERE peer=? AND idempotency_key=? "
+                    "AND state IN ('queued','processing','ready') AND expires>=?",
+                    (peer, idempotency_key, now)
+                ).fetchone()
+            if not existing:
+                raise
+            duplicate = self._row(existing)
+        result = duplicate
+        result['deduplicated'] = bool(idempotency_key and result['id'] != job_id)
+        return result
 
     def set_processing(self, job_id):
         now = time.time()
@@ -148,11 +188,12 @@ class ShortcutStore:
                 return None
             db.execute(
                 "UPDATE shortcut_jobs SET state='ready', updated=?, expires=?, ttl=?, "
-                'url=NULL, kind=?, source=?, platform_label=?, title=?, name=?, mime=?, '
-                'size=?, tempdir=?, token=?, error_status=NULL, error_code=NULL, '
-                "error_message=NULL, error_retry_after=NULL WHERE id=?",
-                (now, now + ttl, ttl, kind, source, platform_label, title, name, mime,
-                 size, tempdir, token, job_id)
+                'url=NULL, format_id=?, kind=?, source=?, platform_label=?, title=?, name=?, mime=?, '
+                'size=?, tempdir=?, token=?, staged_bytes=?, stage_total=?, '
+                'error_status=NULL, error_code=NULL, error_message=NULL, '
+                "error_retry_after=NULL WHERE id=?",
+                (now, now + ttl, ttl, format_id, kind, source, platform_label, title, name, mime,
+                 size, tempdir, token, int(size), int(size), job_id)
             )
             updated = db.execute('SELECT * FROM shortcut_jobs WHERE id=?', (job_id,)).fetchone()
         return self._row(updated)
@@ -165,14 +206,39 @@ class ShortcutStore:
             tempdir = row['tempdir'] if row else None
             db.execute(
                 "UPDATE shortcut_jobs SET state='failed', updated=?, expires=?, url=NULL, "
-                'tempdir=NULL, token=NULL, error_status=?, error_code=?, error_message=?, '
-                'error_retry_after=? WHERE id=?',
+                'tempdir=NULL, token=NULL, idempotency_key=NULL, staged_bytes=0, stage_total=NULL, '
+                'error_status=?, error_code=?, error_message=?, error_retry_after=? WHERE id=?',
                 (now, now + ttl, status, code, message, retry_after, job_id)
             )
             updated = db.execute('SELECT * FROM shortcut_jobs WHERE id=?', (job_id,)).fetchone()
         if tempdir:
             self._safe_remove(tempdir)
         return self._row(updated)
+
+    def find_active_by_key(self, peer, idempotency_key):
+        if not idempotency_key:
+            return None
+        self.purge()
+        now = time.time()
+        with self.transaction() as db:
+            row = db.execute(
+                "SELECT * FROM shortcut_jobs WHERE peer=? AND idempotency_key=? "
+                "AND state IN ('queued','processing','ready') AND expires>=?",
+                (peer, idempotency_key, now)
+            ).fetchone()
+        return self._row(row)
+
+    def set_progress(self, job_id, staged_bytes, stage_total=None):
+        if not isinstance(staged_bytes, int) or isinstance(staged_bytes, bool) or staged_bytes < 0:
+            return
+        total = stage_total if isinstance(stage_total, int) and not isinstance(stage_total, bool) and stage_total >= 0 else None
+        now = time.time()
+        with self.transaction() as db:
+            db.execute(
+                "UPDATE shortcut_jobs SET staged_bytes=?, stage_total=?, updated=? "
+                "WHERE id=? AND state IN ('queued','processing')",
+                (staged_bytes, total, now, job_id)
+            )
 
     def get_job(self, job_id, peer):
         self.purge()
@@ -256,7 +322,8 @@ class ShortcutStore:
         with self.transaction() as db:
             db.execute(
                 "UPDATE shortcut_jobs SET state='failed', updated=?, expires=?, url=NULL, "
-                'tempdir=NULL, token=NULL, error_status=503, error_code=?, error_message=? '
+                'tempdir=NULL, token=NULL, idempotency_key=NULL, staged_bytes=0, stage_total=NULL, '
+                'error_status=503, error_code=?, error_message=? '
                 "WHERE state IN ('queued', 'processing')",
                 (now, now + FAILURE_TTL, 'server_restarted',
                  'The server restarted before this download was ready. Request a new link.')

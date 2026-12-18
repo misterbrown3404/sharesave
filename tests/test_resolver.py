@@ -290,5 +290,65 @@ class NormalizationTests(unittest.TestCase):
         self.assertEqual(result['formats'][0]['id'], 'f039')
 
 
+class PreferredFormatTests(unittest.TestCase):
+    def choices(self):
+        return [
+            {'id': '1080p', 'kind': 'video', 'ext': 'mp4', 'height': 1080, 'width': 1920,
+             'filesize': 9_000_000, 'has_video': True, 'has_audio': True, 'requires_merge': False},
+            {'id': '720p', 'kind': 'video', 'ext': 'webm', 'height': 720, 'width': 1280,
+             'filesize': 4_000_000, 'has_video': True, 'has_audio': True, 'requires_merge': False},
+            {'id': '480p', 'kind': 'video', 'ext': 'mp4', 'height': 480, 'width': 854,
+             'filesize': 2_000_000, 'has_video': True, 'has_audio': True, 'requires_merge': False},
+            {'id': 'audio', 'kind': 'audio', 'ext': 'm4a', 'height': None, 'width': None,
+             'filesize': 1_000_000, 'has_video': False, 'has_audio': True, 'requires_merge': False},
+        ]
+
+    def test_default_best_and_selected(self):
+        formats = self.choices()
+        self.assertEqual(resolver.select_preferred_format(formats)['id'], '1080p')
+        self.assertEqual(resolver.select_preferred_format(formats, prefer='best')['id'], '1080p')
+        self.assertEqual(resolver.select_preferred_format(formats, selected='480p')['id'], '480p')
+
+    def test_resolution_caps_and_smallest_fallback(self):
+        formats = self.choices()
+        self.assertEqual(resolver.select_preferred_format(formats, resolution='1080')['id'], '1080p')
+        self.assertEqual(resolver.select_preferred_format(formats, resolution='720')['id'], '720p')
+        self.assertEqual(resolver.select_preferred_format(formats, resolution='480')['id'], '480p')
+        # No choice at or below the cap: smallest listed video, not audio or the largest.
+        above = [choice for choice in formats if choice['id'] != '480p']
+        self.assertEqual(resolver.select_preferred_format(above, resolution='480')['id'], '720p')
+        # Unknown resolution values fall back rather than inventing a format.
+        self.assertEqual(resolver.select_preferred_format(formats, resolution='8k')['id'], '1080p')
+
+    def test_compact_and_audio_preferences(self):
+        formats = self.choices()
+        self.assertEqual(resolver.select_preferred_format(formats, prefer='compact')['id'], 'audio')
+        self.assertEqual(resolver.select_preferred_format(formats, resolution='compact')['id'], 'audio')
+        self.assertEqual(resolver.select_preferred_format(formats, prefer='audio')['id'], 'audio')
+        self.assertEqual(resolver.select_preferred_format(formats, resolution='audio', format='m4a')['id'], 'audio')
+
+    def test_format_preference_falls_back_to_listed_choices(self):
+        formats = self.choices()
+        self.assertEqual(resolver.select_preferred_format(formats, format='webm')['id'], '720p')
+        self.assertEqual(resolver.select_preferred_format(formats, format='mp4')['id'], '1080p')
+        # Unavailable format still yields a listed choice.
+        self.assertEqual(resolver.select_preferred_format(formats, format='mp3')['id'], '1080p')
+        # Audio-only preference without listed audio falls back to listed formats.
+        video_only = [choice for choice in formats if choice['kind'] != 'audio']
+        self.assertEqual(resolver.select_preferred_format(video_only, prefer='audio')['id'], '1080p')
+        # Resolution cap combined with format preference.
+        self.assertEqual(resolver.select_preferred_format(formats, resolution='720', format='mp4')['id'], '480p')
+
+    def test_invalid_or_empty_inputs(self):
+        self.assertIsNone(resolver.select_preferred_format(None))
+        self.assertIsNone(resolver.select_preferred_format([]))
+        self.assertIsNone(resolver.select_preferred_format([{'id': ''}, None, 'x']))
+        self.assertIsNone(resolver.select_preferred_format([{'ext': 'mp4'}]))
+        # Single choice is returned regardless of preference.
+        one = [self.choices()[1]]
+        for kwargs in ({'prefer': 'compact'}, {'resolution': 'audio'}, {'format': 'mp4'}):
+            self.assertEqual(resolver.select_preferred_format(one, **kwargs)['id'], '720p')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -46,6 +46,10 @@ class FileInput(Input):
 
 class ShortcutInput(Input):
     format_id: Optional[str]=Field(default=None,max_length=160)
+    prefer: Optional[str]=Field(default=None,pattern=r'^(best|compact|audio)$')
+    resolution: Optional[str]=Field(default=None,pattern=r'^(best|1080|720|480|compact|audio)$')
+    format: Optional[str]=Field(default=None,pattern=r'^(auto|mp4|webm|m4a|mp3|ogg|oga|mov|wav|flac)$')
+    idempotency_key: Optional[str]=Field(default=None,min_length=1,max_length=64,pattern=r'^[A-Za-z0-9._:-]+$')
     async_mode: bool=Field(default=False,alias='async')
     model_config=ConfigDict(populate_by_name=True)
 
@@ -510,10 +514,15 @@ def shortcut_ready_json(request,job):
     }
 
 def shortcut_pending_json(request,job,status='pending'):
+    total=job.get('stage_total')
+    total=int(total) if isinstance(total,int) and not isinstance(total,bool) and total>=0 else None
+    staged=int(job.get('staged_bytes') or 0)
     return {'ok':True,'status':status,'job_id':job['id'],
-            'status_url':shortcut_status_url(request,job['id']),'poll_after_ms':2000}
+            'status_url':shortcut_status_url(request,job['id']),'poll_after_ms':2000,
+            'progress':{'phase':'staging' if status=='processing' else 'waiting',
+                        'staged_bytes':max(0,staged),'total_bytes':total}}
 
-def stage_direct(raw,deadline,job_dir,expected=None):
+def stage_direct(raw,deadline,job_dir,expected=None,progress=None):
     c,r,meta=source(raw,'GET',deadline)
     handle=None
     try:
@@ -537,6 +546,13 @@ def stage_direct(raw,deadline,job_dir,expected=None):
         except ValueError as error:raise HTTPException(422,str(error))
         handle=open(os.path.join(job_dir,'payload'),'wb')
         handle.write(prefix);left=meta['size']-len(prefix)
+        written=len(prefix);last_report=[0.0]
+        def report():
+            now=time.monotonic()
+            if written>=meta['size'] or now-last_report[0]>=0.25:
+                last_report[0]=now
+                if progress:progress(written,meta['size'])
+        report()
         while left:
             c.refresh_timeout()
             chunk=r.read1(min(65536,left))
@@ -545,7 +561,8 @@ def stage_direct(raw,deadline,job_dir,expected=None):
             if check_stream:
                 try:check_stream(chunk)
                 except ValueError as error:raise HTTPException(422,str(error))
-            handle.write(chunk);left-=len(chunk)
+            handle.write(chunk);written+=len(chunk);left-=len(chunk)
+            report()
         if check_stream:
             try:check_stream(b'',final=True)
             except ValueError as error:raise HTTPException(422,str(error))
@@ -562,10 +579,15 @@ def stage_direct(raw,deadline,job_dir,expected=None):
             except OSError:pass
         c.close()
 
-def stage_media(raw,info,format_id,deadline,job_dir):
+def stage_media(raw,info,format_id,deadline,job_dir,prefer=None,resolution=None,format_pref=None):
     formats=info.get('formats') or []
-    selector=format_id or info.get('selected')
-    choice=next((f for f in formats if isinstance(f,dict) and f.get('id')==selector),None)
+    if format_id:
+        choice=next((f for f in formats if isinstance(f,dict) and f.get('id')==format_id),None)
+        selector=format_id
+    else:
+        choice=resolver.select_preferred_format(formats,prefer=prefer,selected=info.get('selected'),
+                                                resolution=resolution,format=format_pref)
+        selector=choice.get('id') if isinstance(choice,dict) else info.get('selected')
     if choice is None:
         raise resolver.ExtractionError('invalid_format','Choose one of the listed media formats.')
     try:
@@ -589,28 +611,32 @@ def stage_media(raw,info,format_id,deadline,job_dir):
     finally:
         if tempbase:shutil.rmtree(tempbase,ignore_errors=True)
 
-def prepare_shortcut_file(raw,format_id,deadline,job_dir):
+def prepare_shortcut_file(raw,format_id,deadline,job_dir,prefer=None,progress=None,resolution=None,format_pref=None):
     info=resolve_url(raw,deadline)
     kind=info.get('kind')
     if kind=='file':
-        meta=stage_direct(raw,deadline,job_dir,expected=info)
+        meta=stage_direct(raw,deadline,job_dir,expected=info,progress=progress)
         return {'kind':'file','name':meta['name'],'mime':meta['mime'],'size':meta['size'],
                 'source':meta['host'],'platform_label':meta['host'],'title':meta['name'],'format_id':None}
     if kind=='choices':
         options=info.get('options') or []
         if not options or not isinstance(options[0],dict) or not options[0].get('url'):
             raise HTTPException(422,'No supported public attachments found on this status.')
-        meta=stage_direct(options[0]['url'],deadline,job_dir)
+        meta=stage_direct(options[0]['url'],deadline,job_dir,progress=progress)
         return {'kind':'file','name':meta['name'],'mime':meta['mime'],'size':meta['size'],
                 'source':'mastodon.social','platform_label':'Mastodon','title':meta['name'],'format_id':None}
     if kind=='media':
-        return stage_media(raw,info,format_id,deadline,job_dir)
+        return stage_media(raw,info,format_id,deadline,job_dir,prefer=prefer,resolution=resolution,format_pref=format_pref)
     raise HTTPException(502,'The resolver returned an unexpected response.')
 
-def execute_shortcut_job(job_id,peer,lease,raw,format_id,deadline):
+def execute_shortcut_job(job_id,peer,lease,raw,format_id,deadline,prefer=None,resolution=None,format_pref=None):
     job_dir=shortcut_store.new_job_dir(job_id)
+    def report_progress(written,total):
+        try:shortcut_store.set_progress(job_id,written,total)
+        except sqlite3.Error:pass
     try:
-        result=prepare_shortcut_file(raw,format_id,deadline,job_dir)
+        result=prepare_shortcut_file(raw,format_id,deadline,job_dir,prefer=prefer,progress=report_progress,
+                                     resolution=resolution,format_pref=format_pref)
         try:guarded(lambda:quotas.reserve_bytes(lease,peer,result['size']))
         except HTTPException as error:raise shortcut_http_error(error)
         ready=shortcut_store.set_ready(job_id,tempdir=job_dir,ttl=shortcuts.link_ttl(),**result)
@@ -621,11 +647,12 @@ def execute_shortcut_job(job_id,peer,lease,raw,format_id,deadline):
         shutil.rmtree(job_dir,ignore_errors=True)
         raise
 
-def run_async_shortcut(job_id,peer,lease,raw,format_id):
+def run_async_shortcut(job_id,peer,lease,raw,format_id,prefer=None,resolution=None,format_pref=None):
     try:
         if not shortcut_store.set_processing(job_id):return
         deadline=time.monotonic()+DEADLINE
-        execute_shortcut_job(job_id,peer,lease,raw,format_id,deadline)
+        execute_shortcut_job(job_id,peer,lease,raw,format_id,deadline,prefer=prefer,
+                             resolution=resolution,format_pref=format_pref)
     except Exception as error:
         failure=normalize_shortcut_error(error)
         metrics.record_error(failure.code)
@@ -639,23 +666,51 @@ def shortcut_download(data:ShortcutInput,request:Request):
     lease,peer=shortcut_acquire(request);job=None;submitted=False
     try:
         shortcut_public_base(request)
+        if data.async_mode and data.idempotency_key:
+            try:existing=shortcut_store.find_active_by_key(peer,data.idempotency_key)
+            except sqlite3.Error:raise shortcuts.ShortcutFailure(503,'server_busy','The shortcut job store is unavailable. Try again shortly.',5)
+            if existing:
+                if existing['state']=='ready':
+                    return JSONResponse(content=shortcut_ready_json(request,existing),headers={'Cache-Control':'no-store'})
+                status='pending' if existing['state']=='queued' else 'processing'
+                return JSONResponse(status_code=202,content=shortcut_pending_json(request,existing,status),headers={'Cache-Control':'no-store'})
         if data.async_mode:
             if not shortcut_slots.acquire(blocking=False):
                 raise shortcuts.ShortcutFailure(503,'shortcut_busy','The server is busy preparing another shortcut download. Try again shortly.',5)
             try:
-                job=shortcut_store.create_job(peer,data.url,data.format_id,state='queued')
-                shortcut_pool.submit(run_async_shortcut,job['id'],peer,lease,data.url,data.format_id)
+                job=shortcut_store.create_job(peer,data.url,data.format_id,state='queued',idempotency_key=data.idempotency_key)
+                if job.get('deduplicated'):
+                    shortcut_slots.release()
+                    if job['state']=='ready':
+                        return JSONResponse(content=shortcut_ready_json(request,job),headers={'Cache-Control':'no-store'})
+                    status='pending' if job['state']=='queued' else 'processing'
+                    return JSONResponse(status_code=202,content=shortcut_pending_json(request,job,status),headers={'Cache-Control':'no-store'})
+                shortcut_pool.submit(run_async_shortcut,job['id'],peer,lease,data.url,data.format_id,
+                                     data.prefer,data.resolution,data.format)
                 submitted=True;lease=None
             except Exception:
-                shortcut_slots.release();raise
+                if not job or not job.get('deduplicated'):shortcut_slots.release()
+                raise
             return JSONResponse(status_code=202,content=shortcut_pending_json(request,job),headers={'Cache-Control':'no-store'})
-        job=shortcut_store.create_job(peer,data.url,data.format_id,state='processing')
-        ready=execute_shortcut_job(job['id'],peer,lease,data.url,data.format_id,time.monotonic()+DEADLINE)
+        if data.idempotency_key:
+            try:existing=shortcut_store.find_active_by_key(peer,data.idempotency_key)
+            except sqlite3.Error:raise shortcuts.ShortcutFailure(503,'server_busy','The shortcut job store is unavailable. Try again shortly.',5)
+            if existing:
+                if existing['state']=='ready':
+                    return JSONResponse(content=shortcut_ready_json(request,existing),headers={'Cache-Control':'no-store'})
+                raise shortcuts.ShortcutFailure(409,'duplicate_in_progress','An identical download is already being prepared. Use async polling or retry shortly.',2,existing['id'])
+        job=shortcut_store.create_job(peer,data.url,data.format_id,state='processing',idempotency_key=data.idempotency_key)
+        if job.get('deduplicated'):
+            if job['state']=='ready':
+                return JSONResponse(content=shortcut_ready_json(request,job),headers={'Cache-Control':'no-store'})
+            raise shortcuts.ShortcutFailure(409,'duplicate_in_progress','An identical download is already being prepared. Use async polling or retry shortly.',2,job['id'])
+        ready=execute_shortcut_job(job['id'],peer,lease,data.url,data.format_id,time.monotonic()+DEADLINE,
+                                   prefer=data.prefer,resolution=data.resolution,format_pref=data.format)
         return JSONResponse(content=shortcut_ready_json(request,ready),headers={'Cache-Control':'no-store'})
     except Exception as error:
         failure=normalize_shortcut_error(error)
         if job and not failure.job_id:failure.job_id=job['id']
-        if job and (not data.async_mode or not submitted):
+        if job and (not data.async_mode or not submitted) and not job.get('deduplicated'):
             try:shortcut_store.set_failed(job['id'],failure.status,failure.code,failure.message,failure.retry_after)
             except sqlite3.Error:pass
         raise failure
@@ -743,8 +798,16 @@ def ios_config():
     return JSONResponse(headers={'Cache-Control':'no-store'},content={
         'configured':bool(url),'shortcut_url':url,'configuration_error':error,
         'api_endpoint':'/api/shortcut/download','method':'POST','async_supported':True,
+        'recommended_mode':'async','poll_after_ms':2000,'max_poll_attempts':30,
+        'prefer_options':['best','compact','audio'],'format_id_supported':True,
+        'resolution_options':['best','1080','720','480','compact','audio'],
+        'format_options':['auto','mp4','webm','m4a','mp3','ogg'],
+        'idempotency_key_supported':True,'staging_progress_supported':True,
         'link_ttl_seconds':shortcuts.link_ttl(),'max_bytes':LIMIT,
         'save_targets':['photos','files'],
+        'response_fields':['ok','status','job_id','status_url','filename','mime_type','size',
+                           'download_url','expires_at','expires_in','save_to','progress',
+                           'verification'],
         'note':'ShareSave stages and validates the file. Saving is performed by the Shortcut and cannot be verified by ShareSave.'})
 
 def ops_error(status,code,message,headers=None):

@@ -38,12 +38,16 @@
     install.classList.add('is-disabled');
     if (status) status.textContent = message;
   };
-  const enable = (url, ttl) => {
+  const enable = (url, ttl, data = {}) => {
     if (!install) return;
     install.href = url;
     install.removeAttribute('aria-disabled');
     install.classList.remove('is-disabled');
-    if (status) status.textContent = `Install link configured${ttl ? ` · temporary downloads expire after ${Math.round(ttl / 60)} min` : ''}. Opens iCloud in the Shortcuts app; review every action before adding.`;
+    const extras = [];
+    if (ttl) extras.push(`temporary downloads expire after ${Math.round(ttl / 60)} min`);
+    if (data.async_supported) extras.push('async polling supported');
+    if (data.idempotency_key_supported) extras.push('idempotency keys supported');
+    if (status) status.textContent = `Install link configured${extras.length ? ` · ${extras.join(' · ')}` : ''}. Opens iCloud in the Shortcuts app; the published Shortcut may predate the upgraded recipe, so review every action before adding.`;
   };
   if (install) {
     install.addEventListener('click', e => {
@@ -62,7 +66,7 @@
           valid = u.protocol === 'https:' && (u.hostname === 'www.icloud.com' || u.hostname === 'icloud.com') &&
             /^\/shortcuts\/[A-Za-z0-9_-]{6,128}\/?$/.test(u.pathname) && !u.username && !u.password;
         } catch {}
-        if (valid) { enable(data.shortcut_url, data.link_ttl_seconds); return; }
+        if (valid) { enable(data.shortcut_url, data.link_ttl_seconds, data); return; }
       }
       if (data && data.configuration_error) {
         disable('The server operator has a misconfigured shortcut link: ' + data.configuration_error + ' The button is disabled until it is fixed.');

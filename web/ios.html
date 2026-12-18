@@ -29,12 +29,12 @@
     <div class="ios-copy">
       <div class="eyebrow">Apple Shortcuts · iPhone</div>
       <h1 id="ios-title">Save from the <em>Share Sheet.</em></h1>
-      <p class="lede">Install one Shortcut, share a permitted public link from an app, and let iOS save supported videos and images to Photos or other files to Files. ShareSave resolves and stages the validated file; the Shortcut performs the save.</p>
+      <p class="lede">Install one Shortcut, share a permitted public link from an app, and let iOS save supported videos and images to Photos or other files to Files. ShareSave resolves, validates and automatically stages the file; the Shortcut retrieves it and performs the save.</p>
       <div class="device-pill" id="device-badge"><span class="pulse-dot" aria-hidden="true"></span><span id="device-label">Detecting this device…</span></div>
       <div class="install-box">
         <a class="primary lime install-btn is-disabled" id="shortcut-install" aria-disabled="true">Install iPhone Shortcut</a>
         <p class="install-status" id="install-status" role="status" aria-live="polite">Loading the configured installation link…</p>
-        <p class="micro">The iCloud link is configured by the server operator with <code>SHARESAVE_IOS_SHORTCUT_URL</code>. This page never invents a shortcut link. Only install a Shortcut you trust.</p>
+        <p class="micro">The iCloud link is configured by the server operator with <code>SHARESAVE_IOS_SHORTCUT_URL</code>. This page never invents a shortcut link. The published Shortcut may predate the upgraded recipe below — review its actions, or republish a replacement and update the operator link. Only install a Shortcut you trust.</p>
       </div>
       <p class="micro" id="device-note">Device guidance loads with JavaScript.</p>
     </div>
@@ -66,10 +66,10 @@
   <section class="ios-flow" aria-label="How saving works">
     <div class="flow-item"><span class="num">01</span><div><strong>Share</strong><small>Send one permitted public HTTPS link from the Share Sheet.</small></div></div>
     <div class="flow-item"><span class="num">02</span><div><strong>Resolve &amp; validate</strong><small>Identify the source and check the public file or authorized media format.</small></div></div>
-    <div class="flow-item"><span class="num">03</span><div><strong>Stage &amp; hand off</strong><small>Validate up to 32 MiB, reserve quota, and return a short-lived single-use download URL.</small></div></div>
-    <div class="flow-item"><span class="num">04</span><div><strong>Save on iPhone</strong><small>The Shortcut downloads the file and asks iOS to save to Photos or Files.</small></div></div>
+    <div class="flow-item"><span class="num">03</span><div><strong>Stage automatically</strong><small>Validate up to 32 MiB, reserve quota, and expose real staging progress while the Shortcut polls.</small></div></div>
+    <div class="flow-item"><span class="num">04</span><div><strong>Save &amp; confirm</strong><small>The Shortcut downloads the single-use link, saves to Photos or Files, then notifies you.</small></div></div>
   </section>
-  <p class="honesty-note">ShareSave knows the file was staged and handed to the Shortcut. It cannot see whether iOS completed the save to Photos or Files, so it never reports a gallery save as verified. Check Photos or Files on the device for the final result.</p>
+  <p class="honesty-note">ShareSave knows the file was staged and handed to the Shortcut. It cannot see whether iOS completed the save to Photos or Files, so it never reports a gallery save as verified. The success notification is shown by the Shortcut only after its Save action finishes — check Photos or Files for the final result. Apple Shortcuts does not support Dynamic Island or Live Activity presentations; those belong to a future native companion app, not this Shortcut.</p>
 
   <section class="ios-section" id="install" aria-labelledby="install-title">
     <div class="section-head">
@@ -90,7 +90,7 @@
         </div>
         <span class="step-tag">Step 1</span>
         <h3>Add the Shortcut</h3>
-        <p>On your iPhone, tap <strong>Install iPhone Shortcut</strong> at the top of this page. Review the actions in the Shortcuts app, then tap <strong>Add Shortcut</strong>. If iOS marks the link untrusted, enable <em>Allow Untrusted Shortcuts</em> in Settings → Shortcuts only when you trust the operator.</p>
+        <p>On your iPhone, tap <strong>Install iPhone Shortcut</strong> at the top of this page. Review the actions in the Shortcuts app, then tap <strong>Add Shortcut</strong>. If the configured Shortcut uses an older recipe, build or duplicate a Shortcut from the updated sequence below. If iOS marks the link untrusted, enable <em>Allow Untrusted Shortcuts</em> in Settings → Shortcuts only when you trust the operator.</p>
       </article>
       <article class="step-card">
         <div class="illo" aria-hidden="true">
@@ -117,8 +117,8 @@
           </svg>
         </div>
         <span class="step-tag">Step 3</span>
-        <h3>Share a permitted link</h3>
-        <p>In Safari or an app that shares a URL, open the public page and tap <strong>Share</strong>. Scroll the action list and tap the ShareSave Shortcut. If it is missing, tap <strong>Edit Actions</strong> and enable it under Share Sheet.</p>
+        <h3>Allow first-run permissions</h3>
+        <p>Run the Shortcut once from the Share Sheet. iOS asks for access to <strong>Photos</strong> (Add Photos Only or selected access) when saving images/videos, <strong>Files</strong> when saving other files, and <strong>Notifications</strong> when the Shortcut posts its completion or failure notice. Grant only what you are comfortable with; without notification permission the save still works, but the notice may not appear.</p>
       </article>
       <article class="step-card">
         <div class="illo" aria-hidden="true">
@@ -134,7 +134,7 @@
         </div>
         <span class="step-tag">Step 4</span>
         <h3>Review and save</h3>
-        <p>The Shortcut sends the link to ShareSave, downloads the staged file, and branches on the returned destination: videos and images go to <strong>Save to Photo Album</strong>; other files go to <strong>Save File</strong> in Files. Confirm the item in Photos or Files.</p>
+        <p>Share a permitted public link. The Shortcut posts the first shared URL, polls the job until the validated file is ready, downloads the temporary single-use file, and branches on the returned destination: videos and images go to <strong>Save to Photo Album</strong>; other files go to <strong>Save File</strong> in Files. A success notification appears only after that Save action completes; failures send an alert/notification and stop before saving.</p>
       </article>
     </div>
   </section>
@@ -150,21 +150,21 @@
         <ol class="steps">
           <li>Open the public page or file link in Safari (or the app that contains the link).</li>
           <li>Tap <strong>Share</strong>, then choose the ShareSave Shortcut from the Share Sheet.</li>
-          <li>Wait while ShareSave validates the link, resolves allowed media and stages one file under 32 MiB.</li>
-          <li>The Shortcut downloads the temporary file and saves a video or image to Photos, or another file to Files.</li>
-          <li>Open <strong>Photos → Recents</strong> or <strong>Files</strong> to confirm what iOS saved.</li>
+          <li>Wait while ShareSave validates the link, resolves allowed media and stages one file under 32 MiB. The Shortcut polls automatically; no manual confirmation is required.</li>
+          <li>The Shortcut downloads the temporary single-use file and saves a video or image to Photos, or another file to Files.</li>
+          <li>After the success notification appears, open <strong>Photos → Recents</strong> or <strong>Files</strong> to confirm what iOS saved.</li>
         </ol>
-        <p class="micro">If a source asks for a login, is private, is DRM-protected, is a playlist or live stream, or is not supported by the extractor, the API returns an honest error and the Shortcut stops before saving anything.</p>
+        <p class="micro">If a source asks for a login, is private, is DRM-protected, is a playlist or live stream, or is not supported by the extractor, the API returns an honest error, the Shortcut notifies you with the message and stops before saving anything.</p>
       </article>
       <article class="card">
-        <h3>What the Share Sheet sees</h3>
+        <h3>What the Share Sheet saves</h3>
         <ul class="check-list">
           <li><strong>Direct files:</strong> permitted public HTTPS links with a validated type, size and complete stream checks.</li>
           <li><strong>Public Mastodon media:</strong> public <code>mastodon.social</code> statuses; the Shortcut saves the first listed attachment.</li>
-          <li><strong>Public extractable media:</strong> a single video/audio/page within 32 MiB, using the server's default or a listed <code>format_id</code>.</li>
-          <li><strong>Errors:</strong> login-required, DRM, region-blocked, unavailable, rate-limited, expired-link and oversized cases fail openly with JSON errors.</li>
+          <li><strong>Public extractable media:</strong> one video/audio page within 32 MiB, using the server default or an optional <code>resolution</code>, <code>format</code> or <code>format_id</code> preference among actually listed choices.</li>
+          <li><strong>Errors:</strong> login-required, DRM, region-blocked, unavailable, rate-limited, timeout, expired-link and oversized cases fail openly with JSON errors and a Shortcut notification.</li>
         </ul>
-        <p class="micro">Some apps share text or a screenshot instead of a URL. Copy the link and share it from Safari, or paste it into the <a href="/">ShareSave web app</a>. Do not use private or unauthorized content.</p>
+        <p class="micro">Some apps share plain text or a screenshot instead of a URL. Copy the link and share it from Safari, or paste it into the <a href="/">ShareSave web app</a>. Do not use private or unauthorized content.</p>
       </article>
     </div>
   </section>
@@ -172,24 +172,40 @@
   <section class="ios-section" id="actions" aria-labelledby="actions-title">
     <div class="section-head">
       <div><div class="eyebrow">Shortcut recipe</div><h2 id="actions-title">Exact action sequence.</h2></div>
-      <span class="micro">Build or audit the Shortcut yourself.</span>
+      <span class="micro">Build, audit or replace the Shortcut yourself.</span>
     </div>
     <article class="card recipe">
       <h3>Shortcut details</h3>
-      <p>Enable <strong>Show in Share Sheet</strong> and receive <strong>URLs</strong>. The shortcut can be named “ShareSave to Photos or Files”.</p>
+      <p>Enable <strong>Show in Share Sheet</strong> and receive <strong>URLs</strong>. Name it “ShareSave to Photos or Files”. This recipe uses the asynchronous endpoint so large files never hit the 45-second staging deadline or freeze the Share Sheet extension.</p>
       <ol class="steps action-list">
-        <li><strong>Get URLs from Input</strong> — input: <em>Shortcut Input</em>; take the first item as the shared URL.</li>
-        <li><strong>Get Contents of URL</strong> — URL: <code id="api-endpoint">/api/shortcut/download</code>; method: <code>POST</code>; header: <code>Content-Type: application/json</code>; Request Body: <code>JSON</code> with text field <code>url</code> set to the shared URL (optional <code>format_id</code> from a prior resolve).</li>
-        <li><strong>Get Dictionary Value</strong> — read <code>ok</code>, <code>save_to</code>, <code>filename</code> and <code>download_url</code> from <em>Contents of URL</em>. If <code>ok</code> is false, read <code>error.message</code>, show it with <strong>Show Result</strong> or <strong>Show Alert</strong>, and add <strong>Stop This Shortcut</strong>. Never continue to save on an error.</li>
-        <li><strong>If</strong> <code>save_to</code> is <code>photos</code> — <strong>Get Contents of URL</strong> (URL: <code>download_url</code>, method GET) → <strong>Save to Photo Album</strong> (album: Recents).</li>
-        <li><strong>Otherwise</strong> — <strong>Get Contents of URL</strong> (URL: <code>download_url</code>, method GET) → <strong>Save File</strong> (iCloud Drive or On My iPhone, path e.g. <code>ShareSave</code>). Turn off “Ask Where to Save” for automatic saves, or leave it on to choose.</li>
-        <li><strong>Show Result</strong> — place this after the Save action, for example “Saved to Photos: [filename]” or “Saved to Files: [filename]”. If the request or Save action fails, Shortcuts stops before this step.</li>
+        <li><strong>Get URLs from Input</strong> — input: <em>Shortcut Input</em>. Then <strong>Get Item from List</strong> — <em>First Item</em>. This is the shared URL. If the list is empty, <strong>Show Alert</strong> “No link was shared with ShareSave”, optionally <strong>Show Notification</strong> with the same text, and <strong>Stop This Shortcut</strong>.</li>
+        <li><strong>Get Contents of URL</strong> — URL: <code id="api-endpoint">/api/shortcut/download</code>; Method: <code>POST</code>; Header: <code>Content-Type: application/json</code>; Request Body: <code>JSON</code> with text fields: <code>url</code> = the shared URL, <code>async</code> = <code>true</code>. Optional fields: <code>resolution</code> = <code>best</code> (or <code>1080</code>/<code>720</code>/<code>480</code>/<code>compact</code>/<code>audio</code>), <code>format</code> = <code>auto</code> (or <code>mp4</code>/<code>webm</code>/<code>m4a</code>/<code>mp3</code>/<code>ogg</code>), or an explicit listed <code>format_id</code>. Those preferences only choose among formats the source actually lists. Advanced clients may add an <code>idempotency_key</code> (1–64 letters, digits, <code>.</code>, <code>_</code>, <code>:</code>, <code>-</code>) so retries reuse the same active job.</li>
+        <li><strong>Get Dictionary Value</strong> — from <em>Contents of URL</em>, read <code>ok</code>, <code>status</code>, <code>status_url</code>, <code>error.message</code>, <code>filename</code>, <code>save_to</code>, <code>download_url</code>, <code>expires_at</code>, and <code>progress</code>. If <code>ok</code> is false, or <code>error.message</code> has a value, go straight to the failure branch below. Never continue to save on an error.</li>
+        <li><strong>Repeat</strong> 30 times (about 60 seconds with the 2-second wait below):
+          <ol>
+            <li><strong>If</strong> <code>status</code> is <code>pending</code> or <code>processing</code>: <strong>Wait</strong> 2 seconds, then <strong>Get Contents of URL</strong> with URL <code>status_url</code> and method <code>GET</code>. Re-read <code>status</code>, <code>error.message</code>, <code>filename</code>, <code>save_to</code>, <code>download_url</code>, <code>expires_at</code> and <code>progress</code> from its contents.</li>
+            <li><strong>If</strong> <code>status</code> is <code>failed</code>: <strong>Show Alert</strong> “ShareSave failed: [error.message]” and optionally <strong>Show Notification</strong> with the same text, then <strong>Stop This Shortcut</strong> before any save step.</li>
+          </ol>
+        </li>
+        <li><strong>If</strong> <code>status</code> is not <code>ready</code> after the loop: <strong>Show Alert</strong> “ShareSave timed out while preparing the file. Try again or choose a smaller/simpler source.” Optionally <strong>Show Notification</strong> with the same text, then <strong>Stop This Shortcut</strong>. Do not attempt the download or a success notification.</li>
+        <li><strong>If</strong> <code>download_url</code> has no value or <code>expires_at</code> has already passed: show “The ShareSave download link expired before it could be saved. Run the Shortcut again.” and <strong>Stop This Shortcut</strong>. The link is single-use and expires after <code>SHARESAVE_SHORTCUT_TTL</code> seconds (default 600).</li>
+        <li><strong>Get Contents of URL</strong> — URL: <code>download_url</code>; Method: <code>GET</code>. This retrieves the validated file bytes exactly once; the server deletes its staged copy after the transfer.</li>
+        <li><strong>If</strong> <code>save_to</code> is <code>photos</code> — <strong>Save to Photo Album</strong> (album: Recents) with the downloaded file. <strong>Otherwise</strong> — <strong>Save File</strong> (iCloud Drive or On My iPhone, folder e.g. <code>ShareSave</code>; turn off “Ask Where to Save” for automatic saves, or leave it on to choose each time).</li>
+        <li><strong>Show Notification</strong> — placed only after the Save action succeeds: “Saved to Photos: [filename]” or “Saved to Files: [filename]”. Optionally add <strong>Show Result</strong> with the same text for foreground runs. If the Save action fails, the Shortcut stops or reports the Save error before this notification; it never claims a save that did not happen.</li>
       </ol>
       <details>
-        <summary>Optional asynchronous variant</summary>
-        <p>If extraction can run close to the 45-second server deadline, send <code>"async": true</code> in the POST JSON. The response is HTTP 202 with <code>status_url</code> and <code>poll_after_ms</code>. In the Shortcut, add a <strong>Repeat</strong> loop (for example 30 times): <strong>Get Contents of URL</strong> on <code>status_url</code> → <strong>Get Dictionary Value</strong> <code>status</code>. If <code>ready</code>, continue with the download and save steps above. If <code>failed</code>, show <code>error.message</code> and stop. Otherwise add <strong>Wait</strong> 2 seconds and repeat. If the loop ends without <code>ready</code>, show a timeout message and stop; do not save. Polling never returns a successful save claim.</p>
+        <summary>Failure branch wording (show before Stop This Shortcut)</summary>
+        <p>Use the API's <code>error.code</code>, <code>error.message</code> and <code>Retry-After</code> where useful: <code>rate_limited</code> means wait and retry; <code>shortcut_busy</code> means another job is staging, retry shortly; <code>login_required</code>, <code>drm_protected</code>, <code>unsupported_source</code>, <code>file_too_large</code> and <code>invalid_url</code> mean this link cannot be saved; <code>link_expired</code>/<code>job_expired</code> mean run the Shortcut again. A transport failure (Wi-Fi drop, airplane mode, server unreachable) may stop the Shortcut at the URL action with Shortcuts' own network error; the recipe cannot turn that into a JSON message, so rerun after reconnecting. Never show the success notification on any failure path.</p>
       </details>
-      <p class="micro">Response fields: <code>filename</code>, <code>mime_type</code>, <code>size</code>, <code>download_url</code>, <code>expires_at</code>, <code>expires_in</code>, <code>save_to</code>, <code>verification</code> (<code>file_staged_unverified_save</code>). Download links are random, single-use, bound to the requesting client, and expire after <code>SHARESAVE_SHORTCUT_TTL</code> seconds (default 600).</p>
+      <details>
+        <summary>Why async polling is now the recommended recipe</summary>
+        <p>POST with <code>"async": true</code> returns HTTP 202 with <code>status: "pending"</code>, <code>job_id</code>, <code>status_url</code>, <code>poll_after_ms: 2000</code> and a <code>progress</code> object. While the server fetches and validates the source, polls return <code>status: "processing"</code> with real <code>progress.staged_bytes</code>/<code>progress.total_bytes</code> when direct-file bytes are being staged (processing an extracted media page may show progress unavailable until ready). When ready, the status response has the same fields as the synchronous response: <code>filename</code>, <code>mime_type</code>, <code>size</code>, <code>download_url</code>, <code>expires_at</code>, <code>expires_in</code>, <code>save_to</code>, and <code>verification: "file_staged_unverified_save"</code>. A failed job returns its structured <code>error</code>. Reusing the same <code>idempotency_key</code> while a job is active returns that job's pending/processing/ready state instead of starting a duplicate; synchronous duplicate requests return HTTP 409 <code>duplicate_in_progress</code>.</p>
+      </details>
+      <details>
+        <summary>Publishing a replacement iCloud link</summary>
+        <p>Only the operator can publish a Shortcut and set the server link. After building or updating the Shortcut in Shortcuts, use <strong>Share → Copy iCloud Link</strong> (or publish via the Shortcut's share menu), verify it opens on a phone, then set <code>SHARESAVE_IOS_SHORTCUT_URL</code> to that <code>https://www.icloud.com/shortcuts/…</code> URL and redeploy/restart ShareSave. The page reads the link from the server at runtime; never paste an unverified or invented link into this page. Until the configured Shortcut is replaced with the upgraded recipe, it may still work with the synchronous flow but will not include the polling loop, failure notifications or post-save notification described above.</p>
+      </details>
+      <p class="micro">Response fields: <code>filename</code>, <code>mime_type</code>, <code>size</code>, <code>download_url</code>, <code>expires_at</code>, <code>expires_in</code>, <code>save_to</code>, <code>progress</code>, <code>verification</code> (<code>file_staged_unverified_save</code>). Download links are random, single-use, bound to the requesting client, and expire after <code>SHARESAVE_SHORTCUT_TTL</code> seconds (default 600). <code>save_to</code> is <code>photos</code> only for validated <code>video/*</code> and <code>image/*</code>; everything else is <code>files</code>.</p>
     </article>
   </section>
 
@@ -213,19 +229,23 @@
       </details>
       <details>
         <summary>It says the download link expired or was already used</summary>
-        <p>Temporary links are single-use and expire after a short TTL (10 minutes by default). They are also bound to the client identity that requested them, so a network change can invalidate the handoff. Run the Shortcut again rather than reusing the old link.</p>
+        <p>Temporary links are single-use and expire after a short TTL (10 minutes at minimum by default, configurable 60–3600 seconds server-side). They are also bound to the client identity that requested them, so a network change can invalidate the handoff. Run the Shortcut again rather than reusing the old link. The ShareSave authorisation token is not the download URL; the download URL is returned only once the file is ready.</p>
       </details>
       <details>
-        <summary>The Shortcut times out or reports HTTP 503/504</summary>
-        <p>The server has a 45-second deadline for resolution plus staging, and rate or concurrency limits apply. The source platform may also block the server's egress IP. Retry later. If extraction is slow, use the asynchronous polling variant described above. A 429 means too many requests; wait for the retry window.</p>
+        <summary>The Shortcut times out, is slow or reports HTTP 503/504</summary>
+        <p>The server has a 45-second deadline for resolution plus staging, and rate/concurrency limits apply. The source platform may also block the server's egress IP. Async polling keeps the Shortcut responsive while staging continues; poll up to about 60 seconds before timing out. A 429 <code>rate_limited</code> means wait for the retry window; a 503 <code>shortcut_busy</code> or <code>server_busy</code> means another job is running, wait a few seconds and retry. If the network drops mid-poll or mid-download, the Shortcut stops with a network error; reconnect and rerun.</p>
       </details>
       <details>
         <summary>The file is rejected as too large or unsupported</summary>
-        <p>The maximum staged file is 32 MiB. Direct files must pass type, size and stream-signature checks; extracted media must be a supported non-DRM container. Active web, executable, encrypted or corrupt files are rejected rather than offered as downloads.</p>
+        <p>The maximum staged file is 32 MiB. Direct files must pass type, size and stream-signature checks; extracted media must be a supported non-DRM container. Active web, executable, encrypted or corrupt files are rejected rather than offered as downloads. Choose a smaller source or lower resolution/compact preference when the source lists one.</p>
+      </details>
+      <details>
+        <summary>The success notification never appeared or notifications are blocked</summary>
+        <p>The recipe shows its success notification only after the Save action completes, so a missing notification usually means the Shortcut stopped earlier (check any alert/error) or notification permission was denied. Allow notifications for Shortcuts in iOS Settings → Notifications → Shortcuts, or rerun the Shortcut once to see the permission prompt. If you denied Photos or Files access, the Save action fails and the success branch is never reached.</p>
       </details>
       <details>
         <summary>The Shortcut finished but the video or image is not in Photos</summary>
-        <p>ShareSave cannot verify the save performed by iOS. Open Photos → Recents first. In Settings → Shortcuts, confirm Photos access is allowed; check available storage and that the item is a supported image or video. If the Shortcut showed an error, it stopped before the Save action. Re-run the Shortcut and watch for the final result message, which appears only after the Save action completes.</p>
+        <p>ShareSave cannot verify the save performed by iOS. Open Photos → Recents first. In Settings → Shortcuts, confirm Photos access is allowed (Add Photos Only is enough for saving); check available storage and that the item is a supported image or video. If the Shortcut showed an error, it stopped before the Save action. Re-run the Shortcut and watch for the final success notification, which appears only after the Save action completes.</p>
       </details>
       <details>
         <summary>Audio or a document went to Files instead of Photos</summary>
@@ -233,11 +253,15 @@
       </details>
       <details>
         <summary>The Shortcut is missing from the Share Sheet</summary>
-        <p>Open the Shortcut's details, enable <strong>Show in Share Sheet</strong>, choose <strong>URLs</strong>, and save. In the Share Sheet, tap <strong>Edit Actions</strong> and enable the Shortcut. Apps that share plain text instead of a URL will not pass a link; copy the link and share it from Safari or paste it into the web app.</p>
+        <p>Open the Shortcut's details, enable <strong>Show in Share Sheet</strong>, choose <strong>URLs</strong>, and save. In the Share Sheet, tap <strong>Edit Actions</strong> and enable the Shortcut. Apps that share plain text or a screenshot instead of a URL will not pass a link to <strong>Get URLs from Input</strong>; the Shortcut alerts that no link was shared. Copy the link and share it from Safari or paste it into the web app.</p>
       </details>
       <details>
         <summary>Why did it save only one attachment from a Mastodon post?</summary>
         <p>The Shortcut endpoint returns one staged file per request. For a public Mastodon status with several attachments, it saves the first listed attachment. To save another, share that attachment's direct public URL or use the web app's attachment picker.</p>
+      </details>
+      <details>
+        <summary>Is there a Dynamic Island or Live Activity progress view?</summary>
+        <p>No. Apple Shortcuts does not expose Dynamic Island or Live Activity presentations for this workflow, and this page does not claim them. Real staging progress is visible from the polling response; a future native iOS companion could add ActivityKit Live Activities and WidgetKit views once built and signed as described in the native companion architecture document.</p>
       </details>
     </div>
   </section>
@@ -246,7 +270,7 @@
     <div>
       <div class="eyebrow light">Authorization first</div>
       <h2>Keep what you’re allowed to keep.</h2>
-      <p>Only save public material you have permission to download. ShareSave never bypasses authentication, DRM or access controls, and it never monitors the clipboard. The web app and this Shortcut work together; the final Photos/Files save is controlled and reported by iOS.</p>
+      <p>Only save public material you have permission to download. ShareSave never bypasses authentication, DRM or access controls, and it never monitors the clipboard. The web app and this Shortcut work together; the final Photos/Files save is controlled and reported by iOS, and ShareSave can only confirm staging.</p>
     </div>
     <div class="callout-actions">
       <a class="primary lime" href="/">Open ShareSave</a>
@@ -258,7 +282,6 @@
   <a class="brand" href="/#home"><span class="mark small">↓</span>sharesave.</a>
   <span>Keep what you're allowed to keep.</span>
   <a href="/#privacy">Privacy &amp; limits</a>
-  <a href="/ios">iPhone Shortcut</a>
   <span>© ShareSave</span>
 </footer>
 </body>

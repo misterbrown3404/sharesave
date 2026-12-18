@@ -1,1 +1,49 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#141b18"><meta name="referrer" content="no-referrer"><meta name="description" content="ShareSave — keep what matters, with fewer steps."><link rel="manifest" href="/manifest.json"><link rel="icon" href="/icon.svg"><link rel="stylesheet" href="/style.css"><title>ShareSave — Keep what matters.</title></head><body><header><a class="brand" href="#home"><span class="mark">↓</span>sharesave<span class="dot">.</span></a><nav><a href="#home" data-nav="home">Discover</a><a href="#library" data-nav="library">Downloads</a><a href="/ios">iPhone</a><a href="#setup" data-nav="setup">Get the app</a></nav><button class="quiet settings" data-go="settings" aria-label="Settings">⚙ <span>Settings</span></button></header><main id="main" tabindex="-1"></main><footer><a class="brand" href="#home"><span class="mark small">↓</span>sharesave.</a><span>Keep what you're allowed to keep.</span><a href="#privacy">Privacy & limits</a><span>© ShareSave</span></footer><div id="toast" role="status" aria-live="polite"></div><script type="module" src="/app.js"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#141b18">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="ShareSave — keep what matters, with fewer steps.">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/style.css">
+<title>ShareSave — Keep what matters.</title>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header>
+  <a class="brand" href="#home"><span class="mark">↓</span>sharesave<span class="dot">.</span></a>
+  <nav aria-label="Primary">
+    <a href="#home" data-nav="home">Discover</a>
+    <a href="#library" data-nav="library">Downloads</a>
+    <a href="/ios" target="_blank" rel="noopener">iPhone</a>
+    <a href="#setup" data-nav="setup">Get the app</a>
+  </nav>
+  <div class="header-actions">
+    <button class="dl-indicator" id="dl-indicator" type="button" aria-label="Downloads: no active downloads" aria-expanded="false" aria-controls="dl-panel" data-tone="idle">
+      <svg class="dl-ring" viewBox="0 0 44 44" aria-hidden="true" focusable="false">
+        <circle class="dl-ring-track" cx="22" cy="22" r="18"></circle>
+        <circle class="dl-ring-value" id="dl-ring-value" cx="22" cy="22" r="18" stroke-dasharray="113.097" stroke-dashoffset="113.097"></circle>
+      </svg>
+      <span class="dl-icon" id="dl-icon" aria-hidden="true">↓</span>
+      <span class="dl-readout" id="dl-readout" hidden></span>
+    </button>
+    <button class="quiet settings" type="button" data-go="settings" aria-label="Settings">⚙ <span>Settings</span></button>
+  </div>
+</header>
+<main id="main" tabindex="-1"></main>
+<footer>
+  <a class="brand" href="#home"><span class="mark small">↓</span>sharesave.</a>
+  <span>Keep what you're allowed to keep.</span>
+  <a href="#privacy">Privacy &amp; limits</a>
+  <span>© ShareSave</span>
+</footer>
+<aside class="dl-panel" id="dl-panel" aria-label="Download manager" hidden></aside>
+<div id="toast" role="status" aria-live="polite"></div>
+<div id="sr-status" class="sr-only" role="status" aria-live="polite"></div>
+<script type="module" src="/app.js"></script>
+</body>
+</html>
