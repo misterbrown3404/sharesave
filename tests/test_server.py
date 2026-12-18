@@ -44,6 +44,14 @@ def make_webp(payload=b'abc'):
     chunk=b'VP8 '+struct.pack('<I',len(vp8))+vp8+(b'\x00' if len(vp8)&1 else b'')
     body=b'WEBP'+chunk
     return b'RIFF'+struct.pack('<I',len(body))+body
+def make_bmp(width=2,height=1,bpp=24,clr_used=0,palette=None,payload=None):
+    stride=((width*bpp+31)//32)*4;required=stride*abs(height)
+    if payload is None:payload=b'\x00'*required
+    entries=clr_used or ((1<<bpp) if bpp<=8 else 0)
+    if palette is None:palette=b'\x00'*(entries*4)
+    dib=struct.pack('<IiiHHIIiiII',40,width,height,1,bpp,0,required,2835,2835,clr_used,0)
+    off=14+len(dib)+len(palette);total=off+len(payload)
+    return b'BM'+struct.pack('<IHHI',total,0,0,off)+dib+palette+payload
 class Tests(unittest.TestCase):
     def setUp(self):
         self.tempdir=tempfile.TemporaryDirectory()
@@ -642,6 +650,50 @@ class Tests(unittest.TestCase):
         with patch('server.source',return_value=(con,r,meta)):
             with self.assertRaises(Exception):
                 TestClient(server.app).post('/api/file',json={'url':'https://example.com/b.webp'})
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_valid_bmp_transfer_including_split_prefix(self):
+        small=make_bmp()
+        con=MagicMock();r=MagicMock();r.read1.return_value=small
+        meta={'name':'a.bmp','size':len(small),'host':'example.com','mime':'image/bmp'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.bmp'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,small)
+        self.assertEqual(res.headers['x-sharesave-mime'],'image/bmp')
+        body=make_bmp(width=40,height=8)
+        self.assertGreater(len(body),512)
+        prefix,chunk=body[:512],body[512:]
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'b.bmp','size':len(body),'host':'example.com','mime':'image/bmp'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/b.bmp'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,body)
+        self.assertEqual(res.headers['content-length'],str(len(body)))
+        con.close.assert_called()
+    def test_invalid_bmp_prefix_rejected_before_headers(self):
+        body=make_bmp()[:-1]
+        con=MagicMock();r=MagicMock();r.read1.return_value=body
+        meta={'name':'a.bmp','size':len(body),'host':'example.com','mime':'image/bmp'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.bmp'})
+        self.assertEqual(res.status_code,422)
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_streamed_bmp_failure_aborts_and_releases(self):
+        body=bytearray(make_bmp(width=2,height=1,bpp=8))
+        self.assertGreater(len(body),512)
+        body[54+200*4+3]=1
+        body=bytes(body)
+        prefix,chunk=body[:512],body[512:]
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'b.bmp','size':len(body),'host':'example.com','mime':'image/bmp'}
+        with patch('server.source',return_value=(con,r,meta)):
+            with self.assertRaises(Exception):
+                TestClient(server.app).post('/api/file',json={'url':'https://example.com/b.bmp'})
         con.close.assert_called()
         with server.quotas.transaction() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)

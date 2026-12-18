@@ -268,6 +268,64 @@ def verify_webp_stream(doc, chunk=7, mime='image/webp'):
     check(b'', final=True)
 
 
+def bmp_file(dib, palette=b'', masks=b'', gap=b'', pixels=b'', off_bits=None,
+             file_size=None, reserved1=0, reserved2=0, signature=b'BM'):
+    header_end = 14 + len(dib) + len(masks) + len(palette) + len(gap)
+    declared_off = header_end if off_bits is None else off_bits
+    total = header_end + len(pixels)
+    declared_size = total if file_size is None else file_size
+    return (signature + struct.pack('<IHHI', declared_size, reserved1, reserved2, declared_off) +
+            dib + masks + palette + gap + pixels)
+
+
+def make_bmp(width=2, height=1, bpp=24, planes=1, compression=0, dib_size=40,
+             size_image=None, clr_used=0, palette=None, masks=None, alpha=None,
+             pixels=None, gap=b'', off_bits=None, file_size=None,
+             reserved1=0, reserved2=0):
+    stride = ((width * bpp + 31) // 32) * 4
+    required = stride * abs(height)
+    extra_masks = b''
+    if dib_size == 12:
+        dib = struct.pack('<IHHHH', 12, width, height, planes, bpp)
+        entries = (1 << bpp) if 0 < bpp <= 8 else 0
+        entry_size = 3
+    else:
+        if compression == 3 and masks is None:
+            masks = ((0x7c00, 0x03e0, 0x001f) if bpp == 16 else
+                     (0x00ff0000, 0x0000ff00, 0x000000ff))
+        dib = struct.pack('<IiiHHIIiiII', dib_size, width, height, planes, bpp,
+                          compression, required if size_image is None else size_image,
+                          2835, 2835, clr_used, 0)
+        extra = b''
+        if compression == 3:
+            if dib_size == 40:
+                extra_masks = struct.pack('<III', *masks)
+            elif dib_size >= 52:
+                extra = struct.pack('<III', *masks)
+                if dib_size >= 56:
+                    extra += struct.pack('<I', 0 if alpha is None else alpha)
+        if len(extra) > dib_size - 40:
+            raise ValueError('mask fields do not fit the DIB header')
+        dib += extra + b'\x00' * (dib_size - 40 - len(extra))
+        entries = clr_used or ((1 << bpp) if bpp <= 8 else 0)
+        entry_size = 4
+    if palette is None:
+        palette = b'\x00' * (entries * entry_size)
+    if pixels is None:
+        pixels = b'\x00' * required
+    return bmp_file(dib, palette=palette, masks=extra_masks, gap=gap, pixels=pixels,
+                    off_bits=off_bits, file_size=file_size, reserved1=reserved1,
+                    reserved2=reserved2)
+
+
+def verify_bmp_stream(doc, chunk=7, mime='image/bmp'):
+    verify_prefix(mime, doc[:512])
+    check = stream_verifier(doc[:min(chunk, len(doc))], mime, len(doc))
+    for offset in range(min(chunk, len(doc)), len(doc), chunk):
+        check(doc[offset:offset + chunk])
+    check(b'', final=True)
+
+
 class ContentTests(unittest.TestCase):
     def test_matching_common_formats(self):
         cases = [
@@ -1316,6 +1374,179 @@ class ContentTests(unittest.TestCase):
         body = trailing[8:] + b'\x00\x00'
         with self.assertRaisesRegex(ValueError, 'trailing data'):
             verify_webp_stream(b'RIFF' + struct.pack('<I', len(body)) + body, chunk=7)
+
+    def test_bmp_stream_verifier_accepts_headers_palettes_and_bitfields(self):
+        core8_palette = b''.join(bytes([i, 255 - i, (i * 7) & 255]) for i in range(256))
+        cases = {
+            'core24': make_bmp(dib_size=12, width=2, height=1, bpp=24),
+            'core8': make_bmp(dib_size=12, width=2, height=1, bpp=8,
+                              palette=core8_palette),
+            'core4': make_bmp(dib_size=12, width=3, height=2, bpp=4),
+            'core1': make_bmp(dib_size=12, width=5, height=2, bpp=1),
+            'info24': make_bmp(width=3, height=2, bpp=24),
+            'info24_topdown': make_bmp(width=3, height=-2, bpp=24),
+            'info24_size0': make_bmp(width=2, height=1, bpp=24, size_image=0),
+            'info24_palette': make_bmp(width=2, height=1, bpp=24, clr_used=2,
+                                       palette=b'\x01\x02\x03\x00\x04\x05\x06\x00'),
+            'info8': make_bmp(width=2, height=1, bpp=8, clr_used=4,
+                              palette=b'\x10\x20\x30\x00' * 4),
+            'info1': make_bmp(width=9, height=2, bpp=1, clr_used=2),
+            'info40_16': make_bmp(width=2, height=1, bpp=16, compression=3),
+            'info40_32': make_bmp(width=2, height=1, bpp=32, compression=3),
+            'info52_32': make_bmp(dib_size=52, width=2, height=1, bpp=32,
+                                  compression=3),
+            'info56_32': make_bmp(dib_size=56, width=2, height=1, bpp=32,
+                                  compression=3, alpha=0xff000000),
+            'info108_32': make_bmp(dib_size=108, width=2, height=1, bpp=32,
+                                   compression=3, alpha=0xff000000),
+            'info124_24': make_bmp(dib_size=124, width=2, height=1, bpp=24,
+                                   gap=b'profile-data'),
+        }
+        for name, doc in cases.items():
+            with self.subTest(name=name):
+                verify_bmp_stream(doc, chunk=3)
+                check = stream_verifier(doc[:min(7, len(doc))], 'image/bmp', len(doc))
+                for offset in range(7, len(doc), 7):
+                    check(doc[offset:offset + 7])
+                check(b'', final=True)
+        for name in ('core24', 'info24', 'info40_16', 'info40_32', 'info56_32',
+                     'info8', 'info124_24'):
+            doc = cases[name]
+            for split in range(len(doc) + 1):
+                with self.subTest(split_doc=name, split=split):
+                    check = stream_verifier(doc[:split], 'image/bmp', len(doc))
+                    check(doc[split:], final=True)
+            check = stream_verifier(b'', 'image/bmp', len(doc))
+            for byte in doc:
+                check(bytes([byte]))
+            check(b'', final=True)
+        verify_bmp_stream(make_bmp(width=16384, height=1, bpp=1), chunk=257)
+        verify_bmp_stream(make_bmp(width=1, height=16384, bpp=1), chunk=4096)
+        verify_bmp_stream(make_bmp(width=16384, height=4096, bpp=1), chunk=1 << 20)
+
+    def test_bmp_stream_verifier_rejects_malformed_and_unsupported_files(self):
+        bad_sig = make_bmp()
+        bad_sig = b'BA' + bad_sig[2:]
+        with self.assertRaisesRegex(ValueError, 'invalid signature'):
+            stream_verifier(bad_sig[:42], 'image/bmp', len(bad_sig))
+        good = make_bmp()
+        check = stream_verifier(good[:-1], 'image/bmp', len(good))
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            check(b'', final=True)
+        check = stream_verifier(b'BM\x01\x00', 'image/bmp', 20)
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            check(b'', final=True)
+        with self.assertRaisesRegex(ValueError, 'file size does not match'):
+            verify_bmp_stream(make_bmp(file_size=1))
+        for kwargs in ({'reserved1': 1}, {'reserved2': 1}):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaisesRegex(ValueError, 'reserved fields are nonzero'):
+                    verify_bmp_stream(make_bmp(**kwargs))
+        for dib_size in (16, 64):
+            with self.subTest(dib_size=dib_size):
+                dib = struct.pack('<I', dib_size) + b'\x00' * (dib_size - 4)
+                with self.assertRaisesRegex(ValueError, 'unsupported DIB header size'):
+                    verify_bmp_stream(bmp_file(dib, pixels=b'\x00' * 16))
+        for kwargs in [
+            {'dib_size': 12, 'width': 0, 'height': 1, 'bpp': 24, 'pixels': b''},
+            {'dib_size': 12, 'width': 16385, 'height': 1, 'bpp': 24, 'pixels': b''},
+            {'dib_size': 12, 'width': 2, 'height': 1, 'bpp': 16, 'pixels': b''},
+        ]:
+            with self.subTest(core=kwargs):
+                with self.assertRaisesRegex(
+                        ValueError, 'dimensions are invalid|unsupported bit depth'):
+                    verify_bmp_stream(make_bmp(**kwargs))
+        with self.assertRaisesRegex(ValueError, 'unsupported plane count'):
+            verify_bmp_stream(make_bmp(dib_size=12, width=2, height=1, planes=2,
+                                       bpp=24, pixels=b''))
+        for kwargs, message in [
+            ({'width': 0, 'height': 1, 'pixels': b''}, 'dimensions are invalid'),
+            ({'width': -1, 'height': 1, 'pixels': b''}, 'dimensions are invalid'),
+            ({'width': 2, 'height': 0, 'pixels': b''}, 'dimensions are invalid'),
+            ({'width': 16385, 'height': 1, 'pixels': b''}, 'dimensions are invalid'),
+            ({'width': 1, 'height': 16385, 'pixels': b''}, 'dimensions are invalid'),
+            ({'width': 16384, 'height': 4097, 'bpp': 1, 'pixels': b''},
+             'dimensions are invalid'),
+            ({'planes': 2, 'width': 2, 'height': 1, 'pixels': b''},
+             'unsupported plane count'),
+            ({'bpp': 2, 'width': 2, 'height': 1, 'pixels': b''},
+             'unsupported bit depth'),
+            ({'bpp': 64, 'width': 2, 'height': 1, 'pixels': b''},
+             'unsupported bit depth'),
+        ]:
+            with self.subTest(info=kwargs):
+                with self.assertRaisesRegex(ValueError, message):
+                    verify_bmp_stream(make_bmp(**kwargs))
+        for compression in (1, 2, 4, 5, 6):
+            with self.subTest(compression=compression):
+                with self.assertRaisesRegex(ValueError, 'unsupported compression method'):
+                    verify_bmp_stream(make_bmp(width=2, height=1, bpp=24,
+                                               compression=compression, pixels=b''))
+        for bpp in (8, 24):
+            with self.subTest(bitfields_bpp=bpp):
+                with self.assertRaisesRegex(ValueError, 'bitfields require 16- or 32-bit'):
+                    verify_bmp_stream(make_bmp(width=2, height=1, bpp=bpp,
+                                               compression=3, pixels=b''))
+        with self.assertRaisesRegex(ValueError, 'image size does not match'):
+            verify_bmp_stream(make_bmp(width=2, height=1, bpp=24, size_image=1,
+                                       pixels=b'\x00' * 8))
+        with self.assertRaisesRegex(ValueError, 'image size does not match'):
+            verify_bmp_stream(make_bmp(width=2, height=1, bpp=24, size_image=9,
+                                       pixels=b'\x00' * 8))
+        for bpp, clr_used in [(8, 257), (4, 17), (1, 3)]:
+            with self.subTest(bpp=bpp, clr_used=clr_used):
+                with self.assertRaisesRegex(ValueError, 'palette entry count is invalid'):
+                    verify_bmp_stream(make_bmp(width=2, height=1, bpp=bpp,
+                                               clr_used=clr_used, palette=b'',
+                                               pixels=b''))
+        with self.assertRaisesRegex(ValueError, 'palette reserved byte is nonzero'):
+            verify_bmp_stream(make_bmp(width=2, height=1, bpp=8, clr_used=1,
+                                       palette=b'\x00\x00\x00\x01', pixels=b'\x00' * 4))
+        with self.assertRaisesRegex(ValueError, 'palette or masks extend beyond'):
+            verify_bmp_stream(make_bmp(width=2, height=1, bpp=8, clr_used=2,
+                                       palette=b'\x00' * 4, pixels=b'\x00' * 4))
+        with self.assertRaisesRegex(ValueError, 'palette or masks extend beyond'):
+            verify_bmp_stream(make_bmp(width=2, height=1, bpp=24, off_bits=53))
+        dib40_bitfields = struct.pack('<IiiHHIIiiII', 40, 2, 1, 1, 16, 3, 4,
+                                      2835, 2835, 0, 0)
+        with self.assertRaisesRegex(ValueError, 'palette or masks extend beyond'):
+            verify_bmp_stream(bmp_file(dib40_bitfields, masks=b'\x00' * 4,
+                                       pixels=b'\x00' * 4))
+        for pixels in (b'\x00' * 7, b'\x00' * 9):
+            with self.subTest(pixels=len(pixels)):
+                with self.assertRaisesRegex(ValueError, 'pixel data size does not match'):
+                    verify_bmp_stream(make_bmp(width=2, height=1, bpp=24, pixels=pixels))
+        with self.assertRaisesRegex(ValueError, 'pixel data size does not match'):
+            verify_bmp_stream(make_bmp(width=2, height=1, bpp=24, off_bits=55))
+        for masks in [
+            (0, 0x03e0, 0x001f),
+            (0x10000, 0x03e0, 0x001f),
+            (0x0a00, 0x03e0, 0x001f),
+            (0x0f00, 0x03e0, 0x001f),
+        ]:
+            with self.subTest(masks=masks):
+                with self.assertRaisesRegex(ValueError, 'bitfield masks'):
+                    verify_bmp_stream(make_bmp(width=2, height=1, bpp=16,
+                                               compression=3, masks=masks))
+        with self.assertRaisesRegex(ValueError, 'bitfield masks overlap'):
+            verify_bmp_stream(make_bmp(
+                dib_size=52, width=2, height=1, bpp=32, compression=3,
+                masks=(0xffff0000, 0x0000ffff, 0x000000ff)))
+        for kwargs, message in [
+            ({'bpp': 16, 'alpha': 0x10000}, 'bitfield masks are invalid'),
+            ({'bpp': 32, 'alpha': 0x05000000}, 'bitfield masks are invalid'),
+            ({'bpp': 32, 'alpha': 0x00ff0000}, 'bitfield masks overlap'),
+        ]:
+            with self.subTest(alpha=kwargs):
+                with self.assertRaisesRegex(ValueError, message):
+                    verify_bmp_stream(make_bmp(dib_size=56, width=2, height=1,
+                                               compression=3, **kwargs))
+        palette_doc = bytearray(make_bmp(width=2, height=1, bpp=8))
+        self.assertGreater(len(palette_doc), 512)
+        palette_doc[54 + 200 * 4 + 3] = 1
+        check = stream_verifier(bytes(palette_doc[:512]), 'image/bmp', len(palette_doc))
+        with self.assertRaisesRegex(ValueError, 'palette reserved byte is nonzero'):
+            check(bytes(palette_doc[512:]))
 
 
 if __name__ == '__main__':

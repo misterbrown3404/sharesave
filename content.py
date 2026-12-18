@@ -1,6 +1,6 @@
 """Small, explicit file-signature gate for the direct-file relay.
 
-Checks container headers, JSON syntax, CSV structure and ZIP/OOXML/GZIP/TAR/PNG/GIF/JPEG/WebP
+Checks container headers, JSON syntax, CSV structure and ZIP/OOXML/GZIP/TAR/PNG/GIF/JPEG/WebP/BMP
 containers; not safety, semantics or malware status.
 """
 import codecs, re, struct, zlib
@@ -1155,6 +1155,229 @@ class WebPStreamVerifier:
         self.done = True
 
 
+BMP_MAX_DIMENSION = 16384
+BMP_MAX_PIXELS = 64 * 1024 * 1024
+BMP_CORE_HEADER = 12
+BMP_INFO_HEADERS = {40, 52, 56, 108, 124}
+
+
+def _bmp_contiguous(mask):
+    low = mask & -mask
+    return ((mask + low) & mask) == 0
+
+
+class BMPStreamVerifier:
+    """Incremental uncompressed BMP header, palette and bitfield policy check.
+
+    Validates the 14-byte file header (size, reserved fields, pixel offset),
+    BITMAPCOREHEADER and BITMAPINFOHEADER/V2/V3/V4/V5 dimensions/planes/depth,
+    BI_RGB and BI_BITFIELDS uncompressed layouts, sizeImage and pixel bounds,
+    bitfield mask ranges/contiguity/non-overlap and 4-byte palette entry
+    reserved bytes. Pixel bytes are counted, not interpreted or decoded.
+    """
+    def __init__(self, total_size):
+        self.total_size = total_size
+        self.buf = bytearray()
+        self.consumed = 0
+        self.state = 'file_header'
+        self.done = False
+        self.off_bits = 0
+        self.dib_size = 0
+        self.dib = bytearray()
+        self.dib_remaining = 0
+        self.masks = bytearray()
+        self.extra_mask_bytes = 0
+        self.palette_remaining = 0
+        self.palette_pos = 0
+        self.palette_entry_size = 4
+
+    def feed(self, data, final=False):
+        if data:
+            if self.done:
+                raise ValueError('BMP response has trailing data.')
+            if self.consumed + len(self.buf) + len(data) > self.total_size:
+                raise ValueError('BMP response has trailing data or an unexpected length.')
+            self.buf.extend(data)
+        self._drain()
+        if final and not self.done:
+            raise ValueError('BMP response is incomplete.')
+
+    def _take(self, count):
+        data = bytes(self.buf[:count])
+        del self.buf[:count]
+        self.consumed += count
+        return data
+
+    def _drain(self):
+        while True:
+            state = self.state
+            if state == 'done':
+                if self.buf or self.consumed != self.total_size:
+                    raise ValueError('BMP response has trailing data or an unexpected length.')
+                return
+            if state == 'file_header':
+                if len(self.buf) < 14:
+                    return
+                raw = self._take(14)
+                if raw[:2] != b'BM':
+                    raise ValueError('BMP response has an invalid signature.')
+                size, reserved1, reserved2, off_bits = struct.unpack('<IHHI', raw[2:])
+                if size != self.total_size:
+                    raise ValueError('BMP response file size does not match the file length.')
+                if reserved1 or reserved2:
+                    raise ValueError('BMP response file header reserved fields are nonzero.')
+                self.off_bits = off_bits
+                self.state = 'dib_size'
+                continue
+            if state == 'dib_size':
+                if len(self.buf) < 4:
+                    return
+                raw = self._take(4)
+                size = struct.unpack('<I', raw)[0]
+                if size != BMP_CORE_HEADER and size not in BMP_INFO_HEADERS:
+                    raise ValueError('BMP response uses an unsupported DIB header size.')
+                self.dib_size = size
+                self.dib = bytearray(raw)
+                self.dib_remaining = size - 4
+                self.state = 'dib_rest'
+                continue
+            if state == 'dib_rest':
+                if not self.buf:
+                    return
+                take = min(len(self.buf), self.dib_remaining)
+                self.dib.extend(self._take(take))
+                self.dib_remaining -= take
+                if self.dib_remaining:
+                    continue
+                self._parse_dib(bytes(self.dib))
+                continue
+            if state == 'masks':
+                if not self.buf:
+                    return
+                take = min(len(self.buf), 12 - len(self.masks))
+                self.masks.extend(self._take(take))
+                if len(self.masks) < 12:
+                    continue
+                self._validate_mask_bytes(bytes(self.masks), self.pending_mask_bpp)
+                self._finish_layout()
+                continue
+            if state == 'palette':
+                if not self.buf:
+                    return
+                take = min(len(self.buf), self.palette_remaining)
+                raw = self._take(take)
+                if self.palette_entry_size == 4:
+                    for index, value in enumerate(raw):
+                        if (self.palette_pos + index) % 4 == 3 and value:
+                            raise ValueError('BMP response palette reserved byte is nonzero.')
+                self.palette_pos += take
+                self.palette_remaining -= take
+                if self.palette_remaining == 0:
+                    self.state = 'skip'
+                continue
+            if state == 'skip':
+                if self.buf:
+                    self._take(len(self.buf))
+                if self.consumed == self.total_size:
+                    self.state = 'done'
+                    self.done = True
+                    continue
+                return
+            raise ValueError('BMP response has an invalid state.')
+
+    def _check_dims(self, width, height):
+        if (width <= 0 or height <= 0 or width > BMP_MAX_DIMENSION or
+                height > BMP_MAX_DIMENSION or width * height > BMP_MAX_PIXELS):
+            raise ValueError('BMP response dimensions are invalid or too large.')
+
+    def _parse_dib(self, dib):
+        size = struct.unpack_from('<I', dib, 0)[0]
+        self.extra_mask_bytes = 0
+        if size == BMP_CORE_HEADER:
+            width, height, planes, bpp = struct.unpack_from('<HHHH', dib, 4)
+            self._check_dims(width, height)
+            if planes != 1:
+                raise ValueError('BMP response uses an unsupported plane count.')
+            if bpp not in (1, 4, 8, 24):
+                raise ValueError('BMP response uses an unsupported bit depth.')
+            self.entry_size = 3
+            self.palette_entries = (1 << bpp) if bpp <= 8 else 0
+            self.required = ((width * bpp + 31) // 32) * 4 * height
+        else:
+            width, height, planes, bpp, compression, size_image = struct.unpack_from(
+                '<iiHHII', dib, 4)
+            if width <= 0 or height == 0:
+                raise ValueError('BMP response dimensions are invalid or too large.')
+            self._check_dims(width, abs(height))
+            if planes != 1:
+                raise ValueError('BMP response uses an unsupported plane count.')
+            if bpp not in (1, 4, 8, 16, 24, 32):
+                raise ValueError('BMP response uses an unsupported bit depth.')
+            if compression not in (0, 3):
+                raise ValueError('BMP response uses an unsupported compression method.')
+            if compression == 3 and bpp not in (16, 32):
+                raise ValueError('BMP response bitfields require 16- or 32-bit depth.')
+            clr_used = struct.unpack_from('<I', dib, 32)[0]
+            if bpp <= 8:
+                entries = clr_used or (1 << bpp)
+                if entries < 1 or entries > (1 << bpp):
+                    raise ValueError('BMP response palette entry count is invalid.')
+            else:
+                entries = clr_used
+            self.entry_size = 4
+            self.palette_entries = entries
+            stride = ((width * bpp + 31) // 32) * 4
+            self.required = stride * abs(height)
+            if size_image not in (0, self.required):
+                raise ValueError('BMP response image size does not match its dimensions.')
+            if size == 40 and compression == 3:
+                self.extra_mask_bytes = 12
+                self.pending_mask_bpp = bpp
+            elif compression == 3:
+                alpha = struct.unpack_from('<I', dib, 52)[0] if size >= 56 else 0
+                self._validate_mask_bytes(dib[40:52], bpp, alpha)
+        palette_bytes = self.palette_entries * self.entry_size
+        header_end = 14 + size + self.extra_mask_bytes
+        palette_end = header_end + palette_bytes
+        if self.off_bits < palette_end:
+            raise ValueError('BMP response palette or masks extend beyond the pixel data offset.')
+        if self.off_bits + self.required != self.total_size:
+            raise ValueError('BMP response pixel data size does not match the file length.')
+        if size == 40 and compression == 3:
+            self.state = 'masks'
+            return
+        self._finish_layout()
+
+    def _validate_mask_bytes(self, raw, bpp, alpha=None):
+        if isinstance(raw, (bytes, bytearray)):
+            r, g, b = struct.unpack('<III', raw[:12])
+        else:
+            r, g, b = raw
+        mask_max = (1 << bpp) - 1
+        for mask in (r, g, b):
+            if mask == 0 or mask > mask_max or not _bmp_contiguous(mask):
+                raise ValueError('BMP response bitfield masks are invalid.')
+        a = alpha
+        if a is None:
+            a = 0
+        if a:
+            if a > mask_max or not _bmp_contiguous(a):
+                raise ValueError('BMP response bitfield masks are invalid.')
+            if a & (r | g | b):
+                raise ValueError('BMP response bitfield masks overlap.')
+        if (r & g) or (r & b) or (g & b):
+            raise ValueError('BMP response bitfield masks overlap.')
+
+    def _finish_layout(self):
+        self.palette_entry_size = self.entry_size
+        self.palette_remaining = self.palette_entries * self.entry_size
+        self.palette_pos = 0
+        if self.palette_remaining:
+            self.state = 'palette'
+        else:
+            self.state = 'skip'
+
+
 def _tar_octal(field, label):
     text = field.strip(b' \x00')
     if not text or any(byte < 48 or byte > 55 for byte in text):
@@ -2178,7 +2401,7 @@ def text_stream_verifier(prefix, mime='text/plain'):
 
 
 def stream_verifier(prefix, mime, total_size):
-    """Continue whole-stream checks for text, ZIP/OOXML, GZIP, TAR, PNG, GIF, JPEG and WebP responses."""
+    """Continue whole-stream checks for text, ZIP/OOXML, GZIP, TAR, PNG, GIF, JPEG, WebP and BMP responses."""
     if mime in TEXT_MIMES:
         return text_stream_verifier(prefix, mime)
     if mime in ZIP_MIMES:
@@ -2207,6 +2430,10 @@ def stream_verifier(prefix, mime, total_size):
         return check.feed
     if mime == 'image/webp':
         check = WebPStreamVerifier(total_size)
+        check.feed(prefix)
+        return check.feed
+    if mime == 'image/bmp':
+        check = BMPStreamVerifier(total_size)
         check.feed(prefix)
         return check.feed
     return None
