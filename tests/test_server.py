@@ -52,6 +52,24 @@ def make_bmp(width=2,height=1,bpp=24,clr_used=0,palette=None,payload=None):
     dib=struct.pack('<IiiHHIIiiII',40,width,height,1,bpp,0,required,2835,2835,clr_used,0)
     off=14+len(dib)+len(palette);total=off+len(payload)
     return b'BM'+struct.pack('<IHHI',total,0,0,off)+dib+palette+payload
+def make_tiff(width=2,height=1,compression=1,extra=()):
+    block=b'\x00'*(width*height)
+    entries=[(256,3,[width]),(257,3,[height]),(258,3,[8]),(259,3,[compression]),
+             (262,3,[1]),(273,4,[0]),(277,3,[1]),(279,4,[width*height])]
+    entries.extend(extra);entries.sort(key=lambda entry:entry[0])
+    count=len(entries);block_offset=8+2+count*12+4
+    entries=[(tag,typ,[block_offset] if tag==273 else values) for tag,typ,values in entries]
+    out=bytearray(block_offset)
+    out[:8]=b'II*\x00'+struct.pack('<I',8)
+    struct.pack_into('<H',out,8,count)
+    for index,(tag,typ,values) in enumerate(entries):
+        if typ==3:raw=struct.pack('<'+'H'*len(values),*values);unit=2
+        elif typ==4:raw=struct.pack('<'+'I'*len(values),*values);unit=4
+        else:raw=bytes(values);unit=1
+        pos=10+index*12
+        struct.pack_into('<HHI',out,pos,tag,typ,len(raw)//unit)
+        out[pos+8:pos+12]=raw+b'\x00'*(4-len(raw))
+    return bytes(out)+block
 class Tests(unittest.TestCase):
     def setUp(self):
         self.tempdir=tempfile.TemporaryDirectory()
@@ -694,6 +712,58 @@ class Tests(unittest.TestCase):
         with patch('server.source',return_value=(con,r,meta)):
             with self.assertRaises(Exception):
                 TestClient(server.app).post('/api/file',json={'url':'https://example.com/b.bmp'})
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_valid_tiff_transfer_including_split_prefix(self):
+        small=make_tiff()
+        con=MagicMock();r=MagicMock();r.read1.return_value=small
+        meta={'name':'a.tiff','size':len(small),'host':'example.com','mime':'image/tiff'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.tiff'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,small)
+        self.assertEqual(res.headers['x-sharesave-mime'],'image/tiff')
+        body=make_tiff(width=512,extra=[(50000+i,1,[0]) for i in range(45)])
+        self.assertGreater(len(body),512)
+        prefix,chunk=body[:512],body[512:]
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'b.tiff','size':len(body),'host':'example.com','mime':'image/tiff'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/b.tiff'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,body)
+        self.assertEqual(res.headers['content-length'],str(len(body)))
+        con.close.assert_called()
+    def test_invalid_tiff_prefix_rejected_before_headers(self):
+        body=make_tiff(compression=6)
+        con=MagicMock();r=MagicMock();r.read1.return_value=body
+        meta={'name':'a.tiff','size':len(body),'host':'example.com','mime':'image/tiff'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.tiff'})
+        self.assertEqual(res.status_code,422)
+        self.assertIn('compression',res.json()['detail'])
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_streamed_tiff_failure_aborts_and_releases(self):
+        body=bytearray(make_tiff(width=512,extra=[(50000+i,1,[0]) for i in range(45)]))
+        count=struct.unpack_from('<H',body,8)[0]
+        for index in range(count):
+            pos=10+index*12
+            if struct.unpack_from('<H',body,pos)[0]==50044:
+                self.assertGreater(pos+2,512)
+                struct.pack_into('<H',body,pos+2,99)
+                break
+        else:
+            self.fail('extra TIFF tag not found')
+        body=bytes(body)
+        prefix,chunk=body[:512],body[512:]
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'b.tiff','size':len(body),'host':'example.com','mime':'image/tiff'}
+        with patch('server.source',return_value=(con,r,meta)):
+            with self.assertRaises(Exception):
+                TestClient(server.app).post('/api/file',json={'url':'https://example.com/b.tiff'})
         con.close.assert_called()
         with server.quotas.transaction() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)

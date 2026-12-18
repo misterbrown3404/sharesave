@@ -326,6 +326,188 @@ def verify_bmp_stream(doc, chunk=7, mime='image/bmp'):
     check(b'', final=True)
 
 
+TIFF_TEST_TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1,
+                        8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4}
+
+
+class TiffBlock:
+    def __init__(self, index):
+        self.index = index
+
+
+def tiff_value_bytes(order, typ, values, block_offsets):
+    def resolve(value):
+        return block_offsets[value.index] if isinstance(value, TiffBlock) else value
+    if isinstance(values, (bytes, bytearray)):
+        return bytes(values)
+    if typ == 2:
+        return bytes(values)
+    if typ in (1, 6, 7):
+        return bytes(resolve(value) for value in values)
+    if typ == 3:
+        return struct.pack(order + str(len(values)) + 'H',
+                           *[resolve(value) for value in values])
+    if typ in (4, 13):
+        return struct.pack(order + str(len(values)) + 'I',
+                           *[resolve(value) for value in values])
+    if typ == 8:
+        return struct.pack(order + str(len(values)) + 'h',
+                           *[resolve(value) for value in values])
+    if typ == 9:
+        return struct.pack(order + str(len(values)) + 'i',
+                           *[resolve(value) for value in values])
+    if typ == 11:
+        return struct.pack(order + str(len(values)) + 'f',
+                           *[resolve(value) for value in values])
+    if typ == 12:
+        return struct.pack(order + str(len(values)) + 'd',
+                           *[resolve(value) for value in values])
+    if typ in (5, 10):
+        fmt = 'II' if typ == 5 else 'ii'
+        return b''.join(struct.pack(order + fmt, resolve(a), resolve(b))
+                        for a, b in values)
+    raise ValueError('unsupported test TIFF type')
+
+
+def tiff_document(directories, blocks=(), order='<', first_ifd=None,
+                  trailing=b'', sort=True):
+    normalized = []
+    for directory in directories:
+        if isinstance(directory, dict):
+            item = dict(directory)
+            item.setdefault('entries', [])
+            item.setdefault('sort', sort)
+        else:
+            item = {'entries': list(directory), 'sort': sort}
+        entries = list(item['entries'])
+        if item['sort']:
+            entries = sorted(entries, key=lambda entry: entry[0])
+        item['entries'] = entries
+        normalized.append(item)
+    placeholder = [0] * len(blocks)
+    current = 8
+    ifd_offsets = []
+    value_offsets = []
+    for item in normalized:
+        ifd_offsets.append(current)
+        current += 2 + len(item['entries']) * 12 + 4
+        offsets = []
+        for _, typ, values in item['entries']:
+            raw = tiff_value_bytes(order, typ, values, placeholder)
+            if len(raw) > 4:
+                current = (current + 1) // 2 * 2
+                offsets.append(current)
+                current += len(raw)
+                current = (current + 1) // 2 * 2
+            else:
+                offsets.append(None)
+        value_offsets.append(offsets)
+    block_offsets = []
+    for block in blocks:
+        current = (current + 3) // 4 * 4
+        block_offsets.append(current)
+        current += len(block)
+    out = bytearray(current + len(trailing))
+    out[0:2] = b'II' if order == '<' else b'MM'
+    first = (ifd_offsets[0] if ifd_offsets else 0) if first_ifd is None else first_ifd
+    struct.pack_into(order + 'HI', out, 2, 42, first)
+    for index, item in enumerate(normalized):
+        entries = item['entries']
+        offset = ifd_offsets[index]
+        struct.pack_into(order + 'H', out, offset, len(entries))
+        for entry_index, (tag, typ, values) in enumerate(entries):
+            raw = tiff_value_bytes(order, typ, values, block_offsets)
+            count = len(raw) // TIFF_TEST_TYPE_SIZES[typ]
+            pos = offset + 2 + entry_index * 12
+            struct.pack_into(order + 'HHI', out, pos, tag, typ, count)
+            if len(raw) <= 4:
+                out[pos + 8:pos + 12] = raw + b'\x00' * (4 - len(raw))
+            else:
+                value_offset = value_offsets[index][entry_index]
+                struct.pack_into(order + 'I', out, pos + 8, value_offset)
+                out[value_offset:value_offset + len(raw)] = raw
+        following = item.get(
+            'next', ifd_offsets[index + 1] if index + 1 < len(normalized) else 0)
+        struct.pack_into(order + 'I', out, offset + 2 + len(entries) * 12, following)
+    for block, offset in zip(blocks, block_offsets):
+        out[offset:offset + len(block)] = block
+    if trailing:
+        out[current:] = trailing
+    return bytes(out)
+
+
+def make_tiff(width=2, height=1, samples=3, bits=8, compression=1,
+              photometric=2, planar=1, rows_per_strip=None, tile=None,
+              order='<', blocks=None, offsets=None, byte_counts=None,
+              color_map=None, extra_samples=None, sample_format=None,
+              predictor=None, extra_entries=(), drop_tags=(), trailing=b''):
+    bits_list = list(bits) if isinstance(bits, (list, tuple)) else [bits] * samples
+    tags = [
+        (256, 3, [width]), (257, 3, [height]), (258, 3, bits_list),
+        (259, 3, [compression]), (262, 3, [photometric]), (277, 3, [samples]),
+    ]
+    if color_map is not None:
+        tags.append((320, 3, color_map))
+    if extra_samples is not None:
+        tags.append((338, 3, extra_samples))
+    if sample_format is not None:
+        tags.append((339, 3, sample_format))
+    if predictor is not None:
+        tags.append((317, 3, [predictor]))
+    if planar != 1:
+        tags.append((284, 3, [planar]))
+    planes = 1 if planar == 1 else samples
+    if tile is not None:
+        tile_width, tile_length = tile
+        tags.extend([(322, 3, [tile_width]), (323, 3, [tile_length])])
+        across = (width + tile_width - 1) // tile_width
+        down = (height + tile_length - 1) // tile_length
+        expected = across * down * planes
+        if blocks is None:
+            blocks = [bytes([index + 1]) * 4 for index in range(expected)]
+    else:
+        if rows_per_strip is not None:
+            tags.append((278, 3, [rows_per_strip]))
+        rows_per_strip = rows_per_strip or height
+        strips_per_plane = (height + rows_per_strip - 1) // rows_per_strip
+        expected = strips_per_plane * planes
+        if blocks is None:
+            blocks = []
+            for index in range(expected):
+                if compression == 1:
+                    if planar == 1:
+                        strip_index = index
+                        bits_per_pixel = sum(bits_list)
+                    else:
+                        strip_index = index % strips_per_plane
+                        bits_per_pixel = bits_list[index // strips_per_plane]
+                    rows = min(rows_per_strip, height - strip_index * rows_per_strip)
+                    size = ((width * bits_per_pixel + 7) // 8) * rows
+                else:
+                    size = 4 + index
+                blocks.append(bytes([(index * 37 + 11) & 255]) * size)
+    if offsets is None:
+        offsets = [TiffBlock(index) for index in range(len(blocks))]
+    if byte_counts is None:
+        byte_counts = [len(block) for block in blocks]
+    if tile is not None:
+        tags.extend([(324, 4, offsets), (325, 4, byte_counts)])
+    else:
+        tags.extend([(273, 4, offsets), (279, 4, byte_counts)])
+    tags.extend(extra_entries)
+    tags = [entry for entry in tags if entry[0] not in set(drop_tags)]
+    return tiff_document([{'entries': tags}], blocks=blocks, order=order,
+                         trailing=trailing)
+
+
+def verify_tiff_stream(doc, chunk=7, mime='image/tiff'):
+    verify_prefix(mime, doc[:512])
+    check = stream_verifier(doc[:min(chunk, len(doc))], mime, len(doc))
+    for offset in range(min(chunk, len(doc)), len(doc), chunk):
+        check(doc[offset:offset + chunk])
+    check(b'', final=True)
+
+
 class ContentTests(unittest.TestCase):
     def test_matching_common_formats(self):
         cases = [
@@ -1547,6 +1729,230 @@ class ContentTests(unittest.TestCase):
         check = stream_verifier(bytes(palette_doc[:512]), 'image/bmp', len(palette_doc))
         with self.assertRaisesRegex(ValueError, 'palette reserved byte is nonzero'):
             check(bytes(palette_doc[512:]))
+
+    def test_tiff_stream_verifier_accepts_directories_layouts_and_endianness(self):
+        cases = {
+            'little_rgb_strips': make_tiff(width=4, height=3, samples=3, bits=8,
+                                           rows_per_strip=2),
+            'big_gray_4bit': make_tiff(order='>', width=5, height=2, samples=1,
+                                       bits=4, photometric=1, rows_per_strip=2),
+            'single_inline_strip': make_tiff(width=2, height=1, samples=3, bits=8),
+            'planar_rgb': make_tiff(width=2, height=2, samples=3, bits=8,
+                                    planar=2, rows_per_strip=1),
+            'palette4': make_tiff(width=3, height=2, samples=1, bits=4,
+                                  photometric=3, color_map=[0] * 48),
+            'lzw_predictor': make_tiff(width=3, height=2, compression=5,
+                                       rows_per_strip=1, predictor=2),
+            'deflate': make_tiff(width=3, height=2, compression=8,
+                                 rows_per_strip=1),
+            'packbits': make_tiff(width=3, height=2, compression=32773,
+                                  rows_per_strip=1),
+            'tiled_deflate': make_tiff(width=20, height=17, compression=8,
+                                       tile=(16, 16)),
+            'rgba_extra_samples': make_tiff(width=2, height=3, samples=4,
+                                            extra_samples=[1]),
+            'signed16_gray': make_tiff(width=2, height=1, samples=1, bits=16,
+                                       photometric=1, sample_format=[2]),
+            'incomplete_tail_ignored': make_tiff(trailing=b'\x00' * 12),
+        }
+        for name, doc in cases.items():
+            with self.subTest(name=name):
+                verify_tiff_stream(doc, chunk=3)
+                check = stream_verifier(doc[:min(7, len(doc))], 'image/tiff', len(doc))
+                for offset in range(7, len(doc), 7):
+                    check(doc[offset:offset + 7])
+                check(b'', final=True)
+        for name in ('little_rgb_strips', 'big_gray_4bit', 'planar_rgb', 'palette4',
+                     'tiled_deflate', 'rgba_extra_samples'):
+            doc = cases[name]
+            for split in range(len(doc) + 1):
+                with self.subTest(split_doc=name, split=split):
+                    check = stream_verifier(doc[:split], 'image/tiff', len(doc))
+                    check(doc[split:], final=True)
+            check = stream_verifier(b'', 'image/tiff', len(doc))
+            for byte in doc:
+                check(bytes([byte]))
+            check(b'', final=True)
+
+        def page(block):
+            return [
+                (256, 3, [2]), (257, 3, [1]), (258, 3, [8, 8, 8]),
+                (259, 3, [1]), (262, 3, [2]), (277, 3, [3]),
+                (273, 4, [TiffBlock(block)]), (279, 4, [6]),
+            ]
+
+        multi = tiff_document([page(0), page(1)],
+                              blocks=[b'page-one', b'page-two'])
+        verify_tiff_stream(multi, chunk=5)
+        unsorted = tiff_document([{'entries': list(reversed(page(0))), 'sort': False}],
+                                 blocks=[b'unsorted'])
+        verify_tiff_stream(unsorted, chunk=4)
+
+    def test_tiff_stream_verifier_rejects_malformed_and_unsupported_files(self):
+        def entry_position(doc, tag):
+            order = '<' if doc[:2] == b'II' else '>'
+            ifd = struct.unpack_from(order + 'I', doc, 4)[0]
+            count = struct.unpack_from(order + 'H', doc, ifd)[0]
+            for index in range(count):
+                pos = ifd + 2 + index * 12
+                if struct.unpack_from(order + 'H', doc, pos)[0] == tag:
+                    return order, pos
+            raise KeyError(tag)
+
+        def patch_entry(doc, tag, field, raw):
+            order, pos = entry_position(doc, tag)
+            data = bytearray(doc)
+            data[pos + field:pos + field + len(raw)] = raw
+            return bytes(data)
+
+        good = make_tiff()
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            stream_verifier(b'II*\x00', 'image/tiff', 4)
+        with self.assertRaisesRegex(ValueError, 'invalid byte order'):
+            stream_verifier(b'XX' + good[2:], 'image/tiff', len(good))
+        bigtiff = bytearray(good)
+        struct.pack_into('<H', bigtiff, 2, 43)
+        with self.assertRaisesRegex(ValueError, 'invalid version or uses BigTIFF'):
+            stream_verifier(bytes(bigtiff[:512]), 'image/tiff', len(good))
+        for first_ifd in (0, 4):
+            doc = tiff_document([{'entries': [
+                (256, 3, [2]), (257, 3, [1]), (258, 3, [8, 8, 8]),
+                (259, 3, [1]), (262, 3, [2]), (277, 3, [3]),
+                (273, 4, [TiffBlock(0)]), (279, 4, [6])]}],
+                blocks=[b'123456'], first_ifd=first_ifd)
+            with self.subTest(first_ifd=first_ifd):
+                with self.assertRaisesRegex(ValueError, 'invalid first IFD offset'):
+                    verify_tiff_stream(doc)
+        doc = tiff_document([{'entries': [
+            (256, 3, [2]), (257, 3, [1]), (258, 3, [8, 8, 8]),
+            (259, 3, [1]), (262, 3, [2]), (277, 3, [3]),
+            (273, 4, [TiffBlock(0)]), (279, 4, [6])]}],
+            blocks=[b'123456'], first_ifd=999999)
+        with self.assertRaisesRegex(ValueError, 'IFD offset is out of bounds'):
+            verify_tiff_stream(doc)
+        truncated = good[:14]
+        with self.assertRaisesRegex(ValueError, 'IFD table is truncated'):
+            stream_verifier(truncated[:10], 'image/tiff', len(truncated))
+        too_many = bytearray(good)
+        struct.pack_into('<H', too_many, 8, 513)
+        with self.assertRaisesRegex(ValueError, 'too many entries'):
+            verify_tiff_stream(bytes(too_many))
+        with self.assertRaisesRegex(ValueError, 'unsupported tag type'):
+            verify_tiff_stream(patch_entry(good, 256, 2, b'\x63\x00'))
+        with self.assertRaisesRegex(ValueError, 'invalid count'):
+            verify_tiff_stream(patch_entry(good, 256, 4, b'\x00\x00\x00\x00'))
+        with self.assertRaisesRegex(ValueError, 'duplicate tags'):
+            verify_tiff_stream(make_tiff(extra_entries=[(256, 3, [2])]))
+        with self.assertRaisesRegex(ValueError, 'compression method has an invalid type or count'):
+            verify_tiff_stream(patch_entry(good, 259, 2, b'\x04\x00'))
+        planar = make_tiff(width=2, height=2, planar=2, rows_per_strip=1)
+        with self.assertRaisesRegex(ValueError, 'tag data is out of bounds'):
+            verify_tiff_stream(patch_entry(planar, 273, 8,
+                                           struct.pack('<I', len(planar) + 100)))
+        with self.assertRaisesRegex(ValueError, 'overlap or point backwards'):
+            verify_tiff_stream(patch_entry(planar, 273, 8, struct.pack('<I', 8)))
+
+        check = stream_verifier(good[:10], 'image/tiff', len(good))
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            check(b'', final=True)
+        check = stream_verifier(good[:8], 'image/tiff', len(good) - 1)
+        with self.assertRaisesRegex(ValueError, 'unexpected length'):
+            check(good[8:])
+
+        for kwargs, message in [
+            ({'drop_tags': [256]}, 'missing image dimensions'),
+            ({'drop_tags': [257]}, 'missing image dimensions'),
+            ({'drop_tags': [262]}, 'missing a photometric interpretation'),
+            ({'drop_tags': [273, 279]}, 'missing strip or tile data'),
+            ({'drop_tags': [279]}, 'missing strip offsets or byte counts'),
+            ({'width': 0}, 'dimensions are invalid or too large'),
+            ({'width': 16385}, 'dimensions are invalid or too large'),
+            ({'compression': 6}, 'unsupported compression method'),
+            ({'photometric': 7}, 'unsupported photometric interpretation'),
+            ({'predictor': 3}, 'unsupported predictor'),
+            ({'predictor': 2, 'compression': 1}, 'predictor is not supported'),
+            ({'planar': 3}, 'unsupported planar configuration'),
+            ({'rows_per_strip': 0}, 'invalid rows-per-strip value'),
+            ({'samples': 2, 'bits': [8, 8], 'compression': 5},
+             'samples per pixel do not match'),
+            ({'samples': 3, 'bits': [8, 8], 'compression': 5},
+             'bits-per-sample count does not match'),
+            ({'bits': [7, 7, 7], 'compression': 5}, 'unsupported bit depth'),
+            ({'sample_format': [1, 1], 'compression': 5},
+             'invalid sample format'),
+            ({'sample_format': [1, 1, 9], 'compression': 5},
+             'invalid sample format'),
+            ({'samples': 4, 'extra_samples': [1, 1], 'compression': 5},
+             'extra-samples data is invalid'),
+            ({'samples': 4, 'extra_samples': [3], 'compression': 5},
+             'extra-samples data is invalid'),
+            ({'samples': 1, 'bits': 4, 'photometric': 3, 'color_map': [0] * 45},
+             'color map count does not match'),
+            ({'samples': 1, 'bits': 4, 'photometric': 3, 'drop_tags': [320]},
+             'palette is missing its color map'),
+            ({'extra_entries': [(34665, 4, [999999])]},
+             'IFD pointer is out of bounds'),
+            ({'samples': 3, 'rows_per_strip': 2, 'width': 4, 'height': 3,
+              'compression': 5, 'offsets': [TiffBlock(0)]},
+             'strip offset or byte-count count does not match'),
+            ({'samples': 3, 'rows_per_strip': 2, 'width': 4, 'height': 3,
+              'compression': 5, 'byte_counts': [1]},
+             'strip offset or byte-count count does not match'),
+            ({'samples': 3, 'rows_per_strip': 2, 'width': 4, 'height': 3,
+              'byte_counts': [23, 12]},
+             'strip byte count does not match its uncompressed layout'),
+            ({'samples': 3, 'rows_per_strip': 2, 'width': 4, 'height': 3,
+              'compression': 5, 'offsets': [7, TiffBlock(1)]},
+             'data block is out of bounds'),
+            ({'samples': 3, 'rows_per_strip': 2, 'width': 4, 'height': 3,
+              'compression': 5, 'byte_counts': [0, 12]},
+             'data block is out of bounds'),
+            ({'samples': 3, 'rows_per_strip': 2, 'width': 4, 'height': 3,
+              'compression': 5, 'byte_counts': [1000000, 12]},
+             'data block is out of bounds'),
+            ({'width': 20, 'height': 17, 'compression': 8, 'tile': (8, 16)},
+             'tile dimensions are not multiples of 16'),
+            ({'width': 20, 'height': 17, 'compression': 8, 'tile': (16400, 16)},
+             'tile dimensions are invalid or too large'),
+            ({'width': 20, 'height': 17, 'compression': 8, 'tile': (16, 16),
+              'offsets': [TiffBlock(0), TiffBlock(1), TiffBlock(2)]},
+             'tile offset or byte-count count does not match'),
+            ({'width': 20, 'height': 17, 'compression': 8, 'tile': (16, 16),
+              'drop_tags': [324]}, 'missing tile metadata'),
+        ]:
+            with self.subTest(kwargs=kwargs):
+                doc = make_tiff(**kwargs)
+                with self.assertRaisesRegex(ValueError, message):
+                    verify_tiff_stream(doc)
+        mixed = make_tiff(extra_entries=[
+            (322, 3, [16]), (323, 3, [16]),
+            (324, 4, [TiffBlock(0)]), (325, 4, [6])])
+        with self.assertRaisesRegex(ValueError, 'mixes strips and tiles'):
+            verify_tiff_stream(mixed)
+
+        overlap = make_tiff(width=2, height=1, samples=3, bits=8,
+                            blocks=[b'\x00' * 6], offsets=[8])
+        with self.assertRaisesRegex(ValueError, 'data overlaps its metadata'):
+            verify_tiff_stream(overlap)
+
+        page_entries = lambda block: [
+            (256, 3, [2]), (257, 3, [1]), (258, 3, [8, 8, 8]),
+            (259, 3, [1]), (262, 3, [2]), (277, 3, [3]),
+            (273, 4, [TiffBlock(block)]), (279, 4, [6])]
+        cycle = tiff_document([{'entries': page_entries(0), 'next': 8}],
+                              blocks=[b'123456'])
+        with self.assertRaisesRegex(ValueError, 'IFD chain contains a cycle'):
+            verify_tiff_stream(cycle)
+        many = tiff_document(
+            [{'entries': page_entries(index)} for index in range(65)],
+            blocks=[b'123456'] * 65)
+        with self.assertRaisesRegex(ValueError, 'contains too many IFDs'):
+            verify_tiff_stream(many)
+
+        too_large = make_tiff(width=16384, height=4097, samples=1, bits=1,
+                              photometric=1, compression=5)
+        with self.assertRaisesRegex(ValueError, 'dimensions are invalid or too large'):
+            verify_tiff_stream(too_large)
 
 
 if __name__ == '__main__':

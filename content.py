@@ -1,9 +1,9 @@
 """Small, explicit file-signature gate for the direct-file relay.
 
-Checks container headers, JSON syntax, CSV structure and ZIP/OOXML/GZIP/TAR/PNG/GIF/JPEG/WebP/BMP
+Checks container headers, JSON syntax, CSV structure and ZIP/OOXML/GZIP/TAR/PNG/GIF/JPEG/WebP/BMP/TIFF
 containers; not safety, semantics or malware status.
 """
-import codecs, re, struct, zlib
+import codecs, functools, heapq, re, struct, zlib
 
 TEXT_MIMES = {'text/plain', 'text/csv', 'application/json'}
 ZIP_MIMES = {
@@ -1378,6 +1378,397 @@ class BMPStreamVerifier:
             self.state = 'skip'
 
 
+TIFF_MAX_DIRECTORIES = 64
+TIFF_MAX_ENTRIES = 512
+TIFF_MAX_SAMPLES = 32
+TIFF_MAX_DATA_BLOCKS = 65536
+TIFF_MAX_VALUE_BYTES = 1024 * 1024
+TIFF_TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1,
+                   8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4}
+TIFF_BITS = {1, 2, 4, 8, 16, 32}
+TIFF_COMPRESSIONS = {1, 5, 8, 32773, 32946}
+TIFF_PHOTOMETRIC = {0, 1, 2, 3, 4, 5, 6, 8, 9, 10}
+TIFF_BASE_SAMPLES = {0: 1, 1: 1, 2: 3, 3: 1, 4: 1, 5: 4, 6: 3, 8: 3, 9: 3, 10: 3}
+TIFF_CAPTURE_TAGS = {
+    258: ({3}, TIFF_MAX_SAMPLES),
+    273: ({3, 4}, TIFF_MAX_DATA_BLOCKS),
+    279: ({3, 4}, TIFF_MAX_DATA_BLOCKS),
+    324: ({3, 4}, TIFF_MAX_DATA_BLOCKS),
+    325: ({3, 4}, TIFF_MAX_DATA_BLOCKS),
+    338: ({3}, TIFF_MAX_SAMPLES),
+    339: ({3}, TIFF_MAX_SAMPLES),
+}
+TIFF_SCALAR_TAGS = {
+    254: ({4}, None, 'new subfile type'),
+    255: ({3}, None, 'subfile type'),
+    256: ({3, 4}, 'dimensions', 'image width'),
+    257: ({3, 4}, 'dimensions', 'image length'),
+    259: ({3}, 'compression', 'compression method'),
+    262: ({3}, 'photometric', 'photometric interpretation'),
+    266: ({3}, 'fill_order', 'fill order'),
+    274: ({3}, 'orientation', 'orientation'),
+    277: ({3}, 'samples', 'samples per pixel'),
+    278: ({3, 4}, 'rows', 'rows per strip'),
+    284: ({3}, 'planar', 'planar configuration'),
+    296: ({3}, 'resolution', 'resolution unit'),
+    317: ({3}, 'predictor', 'predictor'),
+    322: ({3, 4}, 'tile', 'tile width'),
+    323: ({3, 4}, 'tile', 'tile length'),
+}
+TIFF_POINTER_TAGS = {34665, 34853, 40965}
+
+
+class TIFFStreamVerifier:
+    """Incremental classic-TIFF directory, tag, layout and range policy check.
+
+    Validates byte order/version, IFD chains and entry tables, tag types and
+    counts, required baseline image tags, dimensions and pixel caps, allowed
+    compression/photometric/sample settings, color-map counts for palettes,
+    strip/tile offsets and byte counts, exact uncompressed strip sizes, and
+    data bounds/overlap against header, IFD and tag payload ranges. It seeks
+    through the response without buffering pixel data; out-of-line tag
+    values must follow their IFD table in the stream. Compressed payloads
+    and ancillary/EXIF/SubIFD structures are not decoded or inspected.
+    """
+    def __init__(self, total_size):
+        if total_size < 8:
+            raise ValueError('TIFF response is incomplete.')
+        self.total_size = total_size
+        self.buf = bytearray()
+        self.start = 0
+        self.received = 0
+        self.actions = []
+        self.sequence = 0
+        self.done = False
+        self.order = '<'
+        self.ifd_offsets = set()
+        self.pending_ifds = 0
+        self.pending_values = 0
+        self.directories = []
+        self.finalized = 0
+        self.metadata_ranges = [(0, 8)]
+        self.data_ranges = []
+        self.data_blocks = 0
+        self._schedule(0, 8, self._parse_header)
+
+    def feed(self, data, final=False):
+        if data:
+            if self.done:
+                raise ValueError('TIFF response has trailing data.')
+            if self.received + len(data) > self.total_size:
+                raise ValueError('TIFF response has trailing data or an unexpected length.')
+            self.buf.extend(data)
+            self.received += len(data)
+        self._drain()
+        if final:
+            if self.done:
+                return
+            if self.received != self.total_size:
+                raise ValueError('TIFF response is incomplete.')
+            if self.actions or self.pending_ifds or self.pending_values:
+                raise ValueError('TIFF response is incomplete.')
+            if not self.directories or self.finalized != len(self.directories):
+                raise ValueError('TIFF response is incomplete.')
+            self._check_data_ranges()
+            self.done = True
+
+    def _schedule(self, start, end, callback):
+        if start < self.start or end < start or end > self.total_size:
+            raise ValueError('TIFF response metadata offsets overlap or point backwards.')
+        self.sequence += 1
+        heapq.heappush(self.actions, (start, self.sequence, end, callback))
+
+    def _drain(self):
+        while self.actions:
+            start, _, end, callback = self.actions[0]
+            if start < self.start:
+                raise ValueError('TIFF response metadata offsets overlap or point backwards.')
+            if start > self.start:
+                skip = min(start - self.start, len(self.buf))
+                if skip:
+                    del self.buf[:skip]
+                    self.start += skip
+                if self.start < start:
+                    return
+            length = end - start
+            if length > len(self.buf):
+                return
+            heapq.heappop(self.actions)
+            raw = bytes(self.buf[:length])
+            del self.buf[:length]
+            self.start += length
+            callback(raw)
+        if self.buf:
+            self.start += len(self.buf)
+            self.buf.clear()
+
+    def _parse_header(self, raw):
+        if raw[:2] == b'II':
+            self.order = '<'
+        elif raw[:2] == b'MM':
+            self.order = '>'
+        else:
+            raise ValueError('TIFF response has an invalid byte order.')
+        if struct.unpack(self.order + 'H', raw[2:4])[0] != 42:
+            raise ValueError('TIFF response has an invalid version or uses BigTIFF.')
+        first = struct.unpack(self.order + 'I', raw[4:8])[0]
+        if first < 8:
+            raise ValueError('TIFF response has an invalid first IFD offset.')
+        self._schedule_ifd(first)
+
+    def _schedule_ifd(self, offset):
+        if offset in self.ifd_offsets:
+            raise ValueError('TIFF response IFD chain contains a cycle.')
+        if len(self.ifd_offsets) >= TIFF_MAX_DIRECTORIES:
+            raise ValueError('TIFF response contains too many IFDs.')
+        if offset < 8 or offset + 6 > self.total_size:
+            raise ValueError('TIFF response IFD offset is out of bounds.')
+        self.ifd_offsets.add(offset)
+        self.pending_ifds += 1
+        self._schedule(offset, offset + 2,
+                       functools.partial(self._parse_ifd_count, offset))
+
+    def _parse_ifd_count(self, offset, raw):
+        count = struct.unpack(self.order + 'H', raw)[0]
+        if count > TIFF_MAX_ENTRIES:
+            raise ValueError('TIFF response IFD contains too many entries.')
+        end = offset + 2 + count * 12 + 4
+        if end > self.total_size:
+            raise ValueError('TIFF response IFD table is truncated.')
+        self._schedule(offset + 2, end,
+                       functools.partial(self._parse_ifd_table, offset, count))
+
+    def _parse_ifd_table(self, offset, count, raw):
+        self.metadata_ranges.append((offset, offset + 2 + count * 12 + 4))
+        state = {'offset': offset, 'tags': set(), 'values': {},
+                 'counts': {}, 'pending': 0}
+        self.directories.append(state)
+        for index in range(count):
+            pos = index * 12
+            tag, typ, elements = struct.unpack_from(self.order + 'HHI', raw, pos)
+            if tag in state['tags']:
+                raise ValueError('TIFF response IFD contains duplicate tags.')
+            state['tags'].add(tag)
+            if typ not in TIFF_TYPE_SIZES:
+                raise ValueError('TIFF response has an unsupported tag type.')
+            if elements < 1:
+                raise ValueError('TIFF response tag has an invalid count.')
+            size = elements * TIFF_TYPE_SIZES[typ]
+            field = raw[pos + 8:pos + 12]
+            if size <= 4:
+                value_offset = None
+                value_bytes = field[:size]
+            else:
+                value_offset = struct.unpack(self.order + 'I', field)[0]
+                if value_offset < 8 or value_offset + size > self.total_size:
+                    raise ValueError('TIFF response tag data is out of bounds.')
+                value_bytes = None
+                self.metadata_ranges.append((value_offset, value_offset + size))
+            if tag in TIFF_CAPTURE_TAGS:
+                types, max_count = TIFF_CAPTURE_TAGS[tag]
+                if typ not in types:
+                    raise ValueError('TIFF response tag %d has an invalid type.' % tag)
+                if elements > max_count or size > TIFF_MAX_VALUE_BYTES:
+                    raise ValueError('TIFF response tag %d has an invalid count.' % tag)
+                if value_offset is None:
+                    state['values'][tag] = self._decode_values(
+                        typ, elements, value_bytes)
+                else:
+                    state['pending'] += 1
+                    self.pending_values += 1
+                    self._schedule(
+                        value_offset, value_offset + size,
+                        functools.partial(self._capture_tag, state, tag, typ, elements))
+            elif tag == 320:
+                if typ != 3:
+                    raise ValueError('TIFF response color map has an invalid type.')
+                if elements > 3 * (1 << 16):
+                    raise ValueError('TIFF response color map has an invalid count.')
+                state['counts'][tag] = elements
+            elif tag in TIFF_SCALAR_TAGS:
+                types, rule, label = TIFF_SCALAR_TAGS[tag]
+                if typ not in types or elements != 1:
+                    raise ValueError('TIFF response %s has an invalid type or count.' % label)
+                value = self._decode_values(typ, 1, value_bytes)[0]
+                self._validate_scalar(rule, value, label)
+                state['values'][tag] = [value]
+            elif tag in TIFF_POINTER_TAGS:
+                if typ not in (4, 13) or elements != 1:
+                    raise ValueError('TIFF response IFD pointer has an invalid type or count.')
+                pointer = self._decode_values(typ, 1, value_bytes)[0]
+                if pointer < 8 or pointer + 2 > self.total_size:
+                    raise ValueError('TIFF response IFD pointer is out of bounds.')
+        next_offset = struct.unpack_from(self.order + 'I', raw, count * 12)[0]
+        self.pending_ifds -= 1
+        if next_offset:
+            self._schedule_ifd(next_offset)
+        if state['pending'] == 0:
+            self._finalize_directory(state)
+
+    def _decode_values(self, typ, count, raw):
+        if typ == 3:
+            if len(raw) != count * 2:
+                raise ValueError('TIFF response tag data is truncated.')
+            return list(struct.unpack(self.order + str(count) + 'H', raw))
+        if typ in (4, 13):
+            if len(raw) != count * 4:
+                raise ValueError('TIFF response tag data is truncated.')
+            return list(struct.unpack(self.order + str(count) + 'I', raw))
+        return list(raw)
+
+    def _validate_scalar(self, rule, value, label):
+        if rule == 'dimensions' and value < 1:
+            raise ValueError('TIFF response dimensions are invalid or too large.')
+        if rule == 'compression' and value not in TIFF_COMPRESSIONS:
+            raise ValueError('TIFF response uses an unsupported compression method.')
+        if rule == 'photometric' and value not in TIFF_PHOTOMETRIC:
+            raise ValueError('TIFF response uses an unsupported photometric interpretation.')
+        if rule == 'fill_order' and value not in (1, 2):
+            raise ValueError('TIFF response uses an unsupported fill order.')
+        if rule == 'orientation' and value not in range(1, 9):
+            raise ValueError('TIFF response uses an invalid orientation.')
+        if rule == 'samples' and not 1 <= value <= TIFF_MAX_SAMPLES:
+            raise ValueError('TIFF response has an invalid samples-per-pixel count.')
+        if rule == 'rows' and value < 1:
+            raise ValueError('TIFF response has an invalid rows-per-strip value.')
+        if rule == 'planar' and value not in (1, 2):
+            raise ValueError('TIFF response uses an unsupported planar configuration.')
+        if rule == 'resolution' and value not in (1, 2, 3):
+            raise ValueError('TIFF response uses an invalid resolution unit.')
+        if rule == 'predictor' and value not in (1, 2):
+            raise ValueError('TIFF response uses an unsupported predictor.')
+        if rule == 'tile' and value < 1:
+            raise ValueError('TIFF response tile dimensions are invalid.')
+
+    def _capture_tag(self, state, tag, typ, count, raw):
+        state['values'][tag] = self._decode_values(typ, count, raw)
+        state['pending'] -= 1
+        self.pending_values -= 1
+        if state['pending'] == 0:
+            self._finalize_directory(state)
+
+    def _finalize_directory(self, state):
+        values = state['values']
+        tags = state['tags']
+        counts = state['counts']
+        if 256 not in values or 257 not in values:
+            raise ValueError('TIFF response IFD is missing image dimensions.')
+        width, height = values[256][0], values[257][0]
+        if (width > 16384 or height > 16384 or width * height > 64 * 1024 * 1024):
+            raise ValueError('TIFF response dimensions are invalid or too large.')
+        if 262 not in values:
+            raise ValueError('TIFF response IFD is missing a photometric interpretation.')
+        photometric = values[262][0]
+        compression = values[259][0] if 259 in values else 1
+        spp = values[277][0] if 277 in values else 1
+        base = TIFF_BASE_SAMPLES[photometric]
+        if spp < base:
+            raise ValueError('TIFF response samples per pixel do not match its photometric interpretation.')
+        if 258 in values:
+            bits = values[258]
+            if len(bits) != spp:
+                raise ValueError('TIFF response bits-per-sample count does not match samples per pixel.')
+            if any(bit not in TIFF_BITS for bit in bits):
+                raise ValueError('TIFF response uses an unsupported bit depth.')
+        else:
+            bits = [1] * spp
+        if 339 in values:
+            formats = values[339]
+            if len(formats) != spp or any(item not in (1, 2, 3, 4) for item in formats):
+                raise ValueError('TIFF response uses an invalid sample format.')
+        if 338 in values:
+            extras = values[338]
+            if len(extras) != spp - base or any(item not in (0, 1, 2) for item in extras):
+                raise ValueError('TIFF response extra-samples data is invalid.')
+        if photometric == 3:
+            if spp != 1 or bits[0] > 16:
+                raise ValueError('TIFF response palette layout is invalid or too large.')
+            if 320 not in counts:
+                raise ValueError('TIFF response palette is missing its color map.')
+            if counts[320] != 3 * (1 << bits[0]):
+                raise ValueError('TIFF response color map count does not match its bit depth.')
+        predictor = values[317][0] if 317 in values else 1
+        if predictor != 1 and compression not in (5, 8, 32946):
+            raise ValueError('TIFF response predictor is not supported with its compression.')
+        planar = values[284][0] if 284 in values else 1
+        planes = 1 if planar == 1 else spp
+        has_strip = 273 in tags or 279 in tags
+        has_tile = 324 in tags or 325 in tags
+        if has_strip and has_tile:
+            raise ValueError('TIFF response mixes strips and tiles.')
+        if has_strip:
+            if 273 not in values or 279 not in values:
+                raise ValueError('TIFF response is missing strip offsets or byte counts.')
+            rows_per_strip = values[278][0] if 278 in values else height
+            strips_per_plane = (height + rows_per_strip - 1) // rows_per_strip
+            expected = strips_per_plane * planes
+            offsets, byte_counts = values[273], values[279]
+            if len(offsets) != expected or len(byte_counts) != expected:
+                raise ValueError('TIFF response strip offset or byte-count count does not match its layout.')
+            self.data_blocks += expected
+            if self.data_blocks > TIFF_MAX_DATA_BLOCKS:
+                raise ValueError('TIFF response contains too many data blocks.')
+            for index in range(expected):
+                offset, count = offsets[index], byte_counts[index]
+                self._validate_block(offset, count)
+                if compression == 1:
+                    if planar == 1:
+                        plane, strip_index = 0, index
+                        bits_per_pixel = sum(bits)
+                    else:
+                        plane = index // strips_per_plane
+                        strip_index = index % strips_per_plane
+                        bits_per_pixel = bits[plane]
+                    rows = min(rows_per_strip, height - strip_index * rows_per_strip)
+                    row_bytes = (width * bits_per_pixel + 7) // 8
+                    if count != rows * row_bytes:
+                        raise ValueError('TIFF response strip byte count does not match its uncompressed layout.')
+        elif has_tile:
+            if 322 not in values or 323 not in values or 324 not in values or 325 not in values:
+                raise ValueError('TIFF response is missing tile metadata.')
+            tile_width, tile_length = values[322][0], values[323][0]
+            if tile_width > 16384 or tile_length > 16384:
+                raise ValueError('TIFF response tile dimensions are invalid or too large.')
+            if tile_width % 16 or tile_length % 16:
+                raise ValueError('TIFF response tile dimensions are not multiples of 16.')
+            across = (width + tile_width - 1) // tile_width
+            down = (height + tile_length - 1) // tile_length
+            expected = across * down * planes
+            offsets, byte_counts = values[324], values[325]
+            if len(offsets) != expected or len(byte_counts) != expected:
+                raise ValueError('TIFF response tile offset or byte-count count does not match its layout.')
+            self.data_blocks += expected
+            if self.data_blocks > TIFF_MAX_DATA_BLOCKS:
+                raise ValueError('TIFF response contains too many data blocks.')
+            for index in range(expected):
+                self._validate_block(offsets[index], byte_counts[index])
+        else:
+            raise ValueError('TIFF response is missing strip or tile data.')
+        state['finalized'] = True
+        self.finalized += 1
+
+    def _validate_block(self, offset, count):
+        if offset < 8 or count < 1 or offset + count > self.total_size:
+            raise ValueError('TIFF response data block is out of bounds.')
+        self.data_ranges.append((offset, offset + count))
+
+    def _check_data_ranges(self):
+        merged = []
+        for start, end in sorted(self.metadata_ranges):
+            if start >= end:
+                continue
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        index = 0
+        for start, end in sorted(self.data_ranges):
+            while index < len(merged) and merged[index][1] <= start:
+                index += 1
+            if index < len(merged) and merged[index][0] < end:
+                raise ValueError('TIFF response data overlaps its metadata.')
+
+
 def _tar_octal(field, label):
     text = field.strip(b' \x00')
     if not text or any(byte < 48 or byte > 55 for byte in text):
@@ -2401,7 +2792,7 @@ def text_stream_verifier(prefix, mime='text/plain'):
 
 
 def stream_verifier(prefix, mime, total_size):
-    """Continue whole-stream checks for text, ZIP/OOXML, GZIP, TAR, PNG, GIF, JPEG, WebP and BMP responses."""
+    """Continue whole-stream checks for text, ZIP/OOXML, GZIP, TAR, PNG, GIF, JPEG, WebP, BMP and TIFF responses."""
     if mime in TEXT_MIMES:
         return text_stream_verifier(prefix, mime)
     if mime in ZIP_MIMES:
@@ -2434,6 +2825,10 @@ def stream_verifier(prefix, mime, total_size):
         return check.feed
     if mime == 'image/bmp':
         check = BMPStreamVerifier(total_size)
+        check.feed(prefix)
+        return check.feed
+    if mime == 'image/tiff':
+        check = TIFFStreamVerifier(total_size)
         check.feed(prefix)
         return check.feed
     return None
