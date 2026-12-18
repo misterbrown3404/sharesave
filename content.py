@@ -1,6 +1,6 @@
 """Small, explicit file-signature gate for the direct-file relay.
 
-Checks container headers, JSON syntax, CSV structure and ZIP/OOXML/GZIP/TAR
+Checks container headers, JSON syntax, CSV structure and ZIP/OOXML/GZIP/TAR/PNG
 containers; not safety, semantics or malware status.
 """
 import codecs, re, struct, zlib
@@ -55,6 +55,177 @@ TAR_MAX_NAME = 4096
 TAR_MAX_TOTAL_CONTENT = 64 * 1024 * 1024
 TAR_TYPES = {b'0': 'file', b'\x00': 'file', b'5': 'dir'}
 TAR_VERSIONS = {b'00', b'\x00\x00', b' \x00', b'  '}
+PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
+PNG_MAX_CHUNKS = 65536
+PNG_MAX_DIMENSION = 16384
+PNG_MAX_PIXELS = 64 * 1024 * 1024
+PNG_BIT_DEPTHS = {0: {1, 2, 4, 8, 16}, 2: {8, 16}, 3: {1, 2, 4, 8}, 4: {8, 16}, 6: {8, 16}}
+PNG_CRITICAL = {b'IHDR', b'PLTE', b'IDAT', b'IEND'}
+
+
+class PNGStreamVerifier:
+    """Incremental PNG chunk, CRC, ordering and dimension-policy check.
+
+    Validates the signature, chunk type/length bounds, chunk CRCs, IHDR
+    parameters and dimension/pixel caps, PLTE rules, consecutive IDAT chunks,
+    the empty IEND and no trailing bytes. Compressed image data is not
+    decompressed or pixel-decoded.
+    """
+    def __init__(self, total_size):
+        self.total_size = total_size
+        self.buf = bytearray()
+        self.consumed = 0
+        self.state = 'signature'
+        self.done = False
+        self.chunks = 0
+        self.chunk_type = b''
+        self.data_left = 0
+        self.collect = None
+        self.crc = 0
+        self.ihdr_seen = False
+        self.plte_seen = False
+        self.idat_started = False
+        self.idat_ended = False
+        self.color_type = None
+        self.bit_depth = None
+
+    def feed(self, data, final=False):
+        if data:
+            if self.done:
+                raise ValueError('PNG response has trailing data.')
+            if self.consumed + len(self.buf) + len(data) > self.total_size:
+                raise ValueError('PNG response has trailing data or an unexpected length.')
+            self.buf.extend(data)
+        self._drain()
+        if final and not self.done:
+            raise ValueError('PNG response is incomplete.')
+
+    def _take(self, count):
+        data = bytes(self.buf[:count])
+        del self.buf[:count]
+        self.consumed += count
+        return data
+
+    def _drain(self):
+        while True:
+            if self.state == 'done':
+                if self.buf or self.consumed != self.total_size:
+                    raise ValueError('PNG response has trailing data or an unexpected length.')
+                return
+            if self.state == 'signature':
+                if len(self.buf) < len(PNG_SIGNATURE):
+                    return
+                if self._take(len(PNG_SIGNATURE)) != PNG_SIGNATURE:
+                    raise ValueError('PNG response has an invalid signature.')
+                self.state = 'chunk_header'
+                continue
+            if self.state == 'chunk_header':
+                if len(self.buf) < 8:
+                    return
+                offset = self.consumed
+                raw = self._take(8)
+                length = struct.unpack('>I', raw[:4])[0]
+                ctype = raw[4:8]
+                if length & 0x80000000:
+                    raise ValueError('PNG response has an invalid chunk length.')
+                if any(not (65 <= byte <= 90 or 97 <= byte <= 122) for byte in ctype):
+                    raise ValueError('PNG response has an invalid chunk type.')
+                if ctype[2] & 0x20:
+                    raise ValueError('PNG response has an invalid reserved chunk-type bit.')
+                if self.chunks >= PNG_MAX_CHUNKS:
+                    raise ValueError('PNG response contains too many chunks.')
+                if ctype == b'IHDR':
+                    if self.chunks != 0 or self.ihdr_seen:
+                        raise ValueError('PNG response IHDR must be the first and only header chunk.')
+                    if length != 13:
+                        raise ValueError('PNG response has an invalid IHDR length.')
+                else:
+                    if not self.ihdr_seen:
+                        raise ValueError('PNG response must start with IHDR.')
+                    if ctype == b'IEND':
+                        if length != 0:
+                            raise ValueError('PNG response has an invalid IEND length.')
+                    elif ctype == b'PLTE':
+                        if self.plte_seen or self.idat_started:
+                            raise ValueError('PNG response PLTE is duplicated or appears after IDAT.')
+                        if self.color_type in (0, 4):
+                            raise ValueError('PNG response PLTE is not allowed for grayscale images.')
+                        if length == 0 or length % 3 != 0 or length > 768:
+                            raise ValueError('PNG response has an invalid PLTE length.')
+                    elif ctype == b'IDAT':
+                        if self.idat_ended:
+                            raise ValueError('PNG response IDAT chunks must be consecutive.')
+                        if self.color_type == 3 and not self.plte_seen:
+                            raise ValueError('PNG response indexed image is missing PLTE before IDAT.')
+                    elif 65 <= ctype[0] <= 90 and ctype not in PNG_CRITICAL:
+                        raise ValueError('PNG response uses an unsupported critical chunk.')
+                    if ctype != b'IDAT' and self.idat_started:
+                        self.idat_ended = True
+                if offset + 12 + length > self.total_size:
+                    raise ValueError('PNG response chunk extends beyond the file.')
+                self.chunks += 1
+                self.chunk_type = ctype
+                self.data_left = length
+                self.collect = bytearray() if ctype in (b'IHDR', b'PLTE') else None
+                self.crc = zlib.crc32(ctype, 0)
+                if ctype == b'IDAT':
+                    self.idat_started = True
+                self.state = 'chunk_data' if length else 'chunk_crc'
+                continue
+            if self.state == 'chunk_data':
+                if not self._chunk_data():
+                    return
+                continue
+            if self.state == 'chunk_crc':
+                if len(self.buf) < 4:
+                    return
+                stored = struct.unpack('>I', self._take(4))[0]
+                if stored != (self.crc & 0xffffffff):
+                    raise ValueError('PNG response chunk checksum does not match.')
+                self._finish_chunk()
+                continue
+            raise ValueError('PNG response has an invalid state.')
+
+    def _chunk_data(self):
+        if not self.buf:
+            return False
+        take = min(len(self.buf), self.data_left, 65536)
+        raw = self._take(take)
+        self.crc = zlib.crc32(raw, self.crc)
+        if self.collect is not None:
+            self.collect.extend(raw)
+        self.data_left -= take
+        if self.data_left == 0:
+            self.state = 'chunk_crc'
+        return True
+
+    def _finish_chunk(self):
+        ctype = self.chunk_type
+        if ctype == b'IHDR':
+            width, height, depth, color, compression, filter_method, interlace = struct.unpack(
+                '>IIBBBBB', bytes(self.collect))
+            if depth not in PNG_BIT_DEPTHS.get(color, set()):
+                raise ValueError('PNG response has an unsupported color type or bit depth.')
+            if (width == 0 or height == 0 or width > PNG_MAX_DIMENSION or
+                    height > PNG_MAX_DIMENSION or width * height > PNG_MAX_PIXELS):
+                raise ValueError('PNG response dimensions are unsupported or too large.')
+            if compression != 0 or filter_method != 0 or interlace not in (0, 1):
+                raise ValueError('PNG response has unsupported IHDR parameters.')
+            self.ihdr_seen = True
+            self.color_type = color
+            self.bit_depth = depth
+        elif ctype == b'PLTE':
+            entries = len(self.collect) // 3
+            if self.color_type == 3 and entries > (1 << self.bit_depth):
+                raise ValueError('PNG response palette has too many entries.')
+            self.plte_seen = True
+        elif ctype == b'IEND':
+            if not self.idat_started:
+                raise ValueError('PNG response is missing image data.')
+            self.state = 'done'
+            self.done = True
+            return
+        self.state = 'chunk_header'
 
 
 def _tar_octal(field, label):
@@ -1080,7 +1251,7 @@ def text_stream_verifier(prefix, mime='text/plain'):
 
 
 def stream_verifier(prefix, mime, total_size):
-    """Continue whole-stream checks for text, ZIP/OOXML, GZIP and TAR responses."""
+    """Continue whole-stream checks for text, ZIP/OOXML, GZIP, TAR and PNG responses."""
     if mime in TEXT_MIMES:
         return text_stream_verifier(prefix, mime)
     if mime in ZIP_MIMES:
@@ -1093,6 +1264,10 @@ def stream_verifier(prefix, mime, total_size):
         return check.feed
     if mime == 'application/x-tar':
         check = TARStreamVerifier(total_size)
+        check.feed(prefix)
+        return check.feed
+    if mime == 'image/png':
+        check = PNGStreamVerifier(total_size)
         check.feed(prefix)
         return check.feed
     return None

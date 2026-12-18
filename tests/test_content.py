@@ -90,6 +90,39 @@ def verify_tar_stream(doc, chunk=7, mime='application/x-tar'):
     check(b'', final=True)
 
 
+def png_chunk(ctype, data, bad_crc=False):
+    crc = zlib.crc32(ctype + data) & 0xffffffff
+    if bad_crc:
+        crc ^= 1
+    return struct.pack('>I', len(data)) + ctype + data + struct.pack('>I', crc)
+
+
+def make_png(width=2, height=2, depth=8, color=2, interlace=0, compression=0,
+             filter_method=0, before=b'', after=b'', idat=b'fake', split_idat=0,
+             ihdr=None, plte=None, plte_data=None, image_data=True):
+    out = b'\x89PNG\r\n\x1a\n'
+    header = ihdr if ihdr is not None else struct.pack(
+        '>IIBBBBB', width, height, depth, color, compression, filter_method, interlace)
+    out += png_chunk(b'IHDR', header) + before
+    if plte or (plte is None and color == 3):
+        out += png_chunk(b'PLTE', plte_data if plte_data is not None else b'\x00\x00\x00\xff\xff\xff')
+    if image_data:
+        if split_idat and len(idat) > split_idat:
+            for offset in range(0, len(idat), split_idat):
+                out += png_chunk(b'IDAT', idat[offset:offset + split_idat])
+        else:
+            out += png_chunk(b'IDAT', idat)
+    return out + after + png_chunk(b'IEND', b'')
+
+
+def verify_png_stream(doc, chunk=7, mime='image/png'):
+    verify_prefix(mime, doc[:512])
+    check = stream_verifier(doc[:min(chunk, len(doc))], mime, len(doc))
+    for offset in range(min(chunk, len(doc)), len(doc), chunk):
+        check(doc[offset:offset + chunk])
+    check(b'', final=True)
+
+
 class ContentTests(unittest.TestCase):
     def test_matching_common_formats(self):
         cases = [
@@ -507,6 +540,107 @@ class ContentTests(unittest.TestCase):
         with patch('content.TAR_MAX_TOTAL_CONTENT', 3):
             with self.assertRaisesRegex(ValueError, 'content exceeds the allowed size'):
                 verify_tar_stream(base, chunk=512)
+
+    def test_png_stream_verifier_accepts_valid_chunks_and_dimensions(self):
+        compact = make_png(
+            idat=bytes(range(256)) * 2, split_idat=5,
+            before=png_chunk(b'tEXt', b'k\x00v'),
+            after=png_chunk(b'tIME', b'\x07\xe2\x01\x01\x00\x00\x00'))
+        for split in range(len(compact) + 1):
+            with self.subTest(split=split):
+                check = stream_verifier(compact[:split], 'image/png', len(compact))
+                check(compact[split:], final=True)
+        check = stream_verifier(b'', 'image/png', len(compact))
+        for byte in compact:
+            check(bytes([byte]))
+        check(b'', final=True)
+        verify_png_stream(make_png(color=3, depth=1, plte_data=b'\x00\x00\x00\xff\xff\xff',
+                                   idat=b'indexed'), chunk=1)
+        verify_png_stream(make_png(color=0, depth=16, idat=b'gray'), chunk=777)
+        verify_png_stream(make_png(width=16384, height=4096, idat=b'max'), chunk=7)
+        verify_png_stream(make_png(idat=b'x' * 200000), chunk=100000)
+        verify_png_stream(make_png(color=3, idat=b'palette'), chunk=11)
+
+    def test_png_stream_verifier_rejects_malformed_and_oversized_images(self):
+        base = make_png()
+        with self.assertRaisesRegex(ValueError, 'trailing data'):
+            verify_png_stream(base + b'x', chunk=7)
+        for truncated in (base[:-1], base[:-12], base[:45]):
+            with self.subTest(length=len(truncated)):
+                with self.assertRaisesRegex(ValueError, 'incomplete|extends beyond'):
+                    verify_png_stream(truncated, chunk=7)
+        bad = bytearray(base)
+        bad[-1] ^= 1
+        with self.assertRaisesRegex(ValueError, 'chunk checksum'):
+            verify_png_stream(bytes(bad), chunk=7)
+        bad = bytearray(base)
+        bad[8:12] = struct.pack('>I', 0x8000000d)
+        with self.assertRaisesRegex(ValueError, 'invalid chunk length'):
+            verify_png_stream(bytes(bad), chunk=7)
+        bad = bytearray(base)
+        bad[12:16] = b'IH1R'
+        with self.assertRaisesRegex(ValueError, 'invalid chunk type'):
+            verify_png_stream(bytes(bad), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'invalid reserved chunk-type bit'):
+            verify_png_stream(make_png(before=png_chunk(b'text', b'x')), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'unsupported critical chunk'):
+            verify_png_stream(make_png(before=png_chunk(b'ABCD', b'x')), chunk=7)
+        sig = b'\x89PNG\r\n\x1a\n'
+        header = png_chunk(b'IHDR', struct.pack('>IIBBBBB', 2, 2, 8, 2, 0, 0, 0))
+        with self.assertRaisesRegex(ValueError, 'must start with IHDR'):
+            verify_png_stream(sig + png_chunk(b'tEXt', b'a\x00b') + header +
+                              png_chunk(b'IDAT', b'x') + png_chunk(b'IEND', b''), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'invalid IHDR length'):
+            verify_png_stream(sig + png_chunk(b'IHDR', b'x' * 12) + png_chunk(b'IEND', b''))
+        with self.assertRaisesRegex(ValueError, 'first and only header chunk'):
+            verify_png_stream(base[:33] + header + base[33:], chunk=7)
+        bad = bytearray(base)
+        bad[33:37] = struct.pack('>I', 0x7ffffff0)
+        with self.assertRaisesRegex(ValueError, 'extends beyond the file'):
+            verify_png_stream(bytes(bad), chunk=7)
+        for kwargs in [
+            {'color': 2, 'depth': 4}, {'color': 1, 'depth': 8}, {'color': 5, 'depth': 8},
+        ]:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaisesRegex(ValueError, 'color type or bit depth'):
+                    verify_png_stream(make_png(**kwargs), chunk=7)
+        for kwargs in [
+            {'width': 0}, {'height': 0}, {'width': 16385}, {'height': 16385},
+            {'width': 16384, 'height': 4097},
+        ]:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaisesRegex(ValueError, 'dimensions are unsupported or too large'):
+                    verify_png_stream(make_png(**kwargs), chunk=7)
+        for kwargs in [
+            {'compression': 1}, {'filter_method': 1}, {'interlace': 2},
+        ]:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaisesRegex(ValueError, 'unsupported IHDR parameters'):
+                    verify_png_stream(make_png(**kwargs), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'must be consecutive'):
+            verify_png_stream(make_png(after=png_chunk(b'tEXt', b'a\x00b') +
+                                       png_chunk(b'IDAT', b'y')), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'missing PLTE before IDAT'):
+            verify_png_stream(make_png(color=3, plte=False), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'not allowed for grayscale'):
+            verify_png_stream(make_png(color=0, plte=True), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'duplicated or appears after IDAT'):
+            verify_png_stream(make_png(color=3, before=png_chunk(b'PLTE', b'\x00' * 6)), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'duplicated or appears after IDAT'):
+            verify_png_stream(make_png(after=png_chunk(b'PLTE', b'\x00' * 6)), chunk=7)
+        for data in (b'', b'\x00\x00', b'\x00' * 771):
+            with self.subTest(plte_length=len(data)):
+                with self.assertRaisesRegex(ValueError, 'invalid PLTE length'):
+                    verify_png_stream(make_png(before=png_chunk(b'PLTE', data)), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'palette has too many entries'):
+            verify_png_stream(make_png(color=3, depth=1, plte_data=b'\x00' * 9), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'missing image data'):
+            verify_png_stream(make_png(image_data=False), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'invalid IEND length'):
+            verify_png_stream(base[:-12] + png_chunk(b'IEND', b'x'), chunk=7)
+        with patch('content.PNG_MAX_CHUNKS', 2):
+            with self.assertRaisesRegex(ValueError, 'too many chunks'):
+                verify_png_stream(base, chunk=7)
 
 
 if __name__ == '__main__':

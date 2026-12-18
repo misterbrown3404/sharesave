@@ -231,7 +231,7 @@ def file(data:FileInput,request:Request):
                 verify_prefix(meta['mime'],prefix,len(prefix)==meta['size'])
                 check_stream=stream_verifier(prefix,meta['mime'],meta['size'])
                 if check_stream and len(prefix)==meta['size']:
-                    # A complete text or ZIP/OOXML file is finalized before headers are sent.
+                    # A complete response is finalized before headers are sent.
                     check_stream(b'',final=True)
                     check_stream=None
             except ValueError as error:raise HTTPException(422,str(error))
