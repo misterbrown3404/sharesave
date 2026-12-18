@@ -11,9 +11,10 @@ profile access is implemented.
 
 Limits in effect for every probe: 32 MiB maximum file, 45-second request
 deadline, a single media page, no live/upcoming streams, no playlists, no DRM.
-FFmpeg was **not installed** in the probe environment. HLS video formats are
-therefore omitted from choices unless FFmpeg is available; merged video+audio
-formats are also omitted.
+FFmpeg was **not installed** in the original local probe environment. HLS video
+formats were therefore omitted from choices unless FFmpeg was available; merged
+video+audio formats were also omitted. The later Railway deployment image does
+include FFmpeg, so its HLS/remux behavior is recorded separately below.
 
 ## Summary
 
@@ -26,6 +27,24 @@ formats are also omitted.
 | Reddit | `/r/<sub>/comments/<id>/<slug>/`, `/comments/<id>/`, `old.reddit.com/...`; `redd.it` short links resolve first | Public post; no login | All three probed comment URLs failed: “Account authentication is required” → `auth_required` (HTTP 422). | None offered. | Not supported. No account/cookie integration. |
 | Pinterest | `/pin/<id>/`; `pin.it` short links resolve by HTTPS redirect first | Public video pin the user may save | Two public video pins extracted 6 choices each (e.g. 57 s origami pin; selected direct `V_720P` 1080×1920 MP4). Smaller HLS video variants were omitted because FFmpeg was absent. | Direct `V_720P` downloaded as 18,403,864 bytes `video/mp4` and passed file validation. The smaller HLS variant without FFmpeg downloaded 3,582,152 bytes but failed MP4 content validation (`invalid_media`), so HLS video formats are now offered only when FFmpeg is present. | Best-effort public video pin extraction through yt-dlp when a direct MP4 is returned; image pins are not treated as video and no silent gallery save exists. |
 | Mastodon | Only `https://mastodon.social/@user/<numeric-id>` public status links | Public status with media attachments | Existing adapter uses the documented public status API; not live re-probed here. | Attachments are downloaded via the direct-file path after the user chooses one. | Supported for public `mastodon.social` statuses only; other instances remain unsupported. Live integration/device validation still pending. |
+
+## Railway deployment-network spot checks (18 December 2026)
+
+These are additional point-in-time probes from the Railway `ams` service at
+`https://sharesave-production.up.railway.app`, not a new support commitment.
+The Railway image includes FFmpeg and yt-dlp. Results can differ from the local
+probe environment because the public egress IP and region differ.
+
+| Source | Probe URL | Observed result | Download result |
+| --- | --- | --- | --- |
+| Streamable | `https://streamable.com/moo` | Metadata returned one 852×480 MP4 choice. | `mp4` downloaded as 3,044,857 bytes `video/mp4`; `ftyp` header checked. |
+| SoundCloud | `https://soundcloud.com/giovannisarani/mezzo-valzer` | Metadata returned `hls_aac_160k` and `hls_aac_96k` with `ffmpeg: true`. | `hls_aac_160k` downloaded as 3,634,704 bytes `audio/mp4`; `ftyp` header checked. Metadata estimated 3,602,680 bytes, so extracted-media `expected_size` was made advisory after the initial request returned a false 409. |
+| Facebook | `https://www.facebook.com/share/v/1F81jU6vXQ/?mibextid=wwXIfr` | `extraction_failed` (422) from this egress IP. | None offered. Honest failure; not a permanent platform guarantee. |
+| Instagram | `https://www.instagram.com/reel/Chunk8-jurw/` | `extraction_failed` (422) from this egress IP. | None offered. Honest failure; no login/cookie workaround. |
+
+The Railway deployment has no nftables host egress boundary or Caddy proxy; it
+uses Railway's managed TLS edge, app-layer URL/DNS/TLS validation and the
+yt-dlp loopback proxy. These results do not change the public-release gates.
 
 ## Other yt-dlp extractors probed
 
@@ -57,8 +76,10 @@ other public HTTPS pages and applies the same validation and error mapping.
   traffic 16 MiB, download traffic 80 MiB, subprocess stdout/stderr caps, process
   group kill on timeout, and a single-file temporary work directory. Downloaded
   bytes are re-validated with `verify_local_file` before being streamed, checked
-  against the 32 MiB limit and `expected_*` metadata, and deleted after the
-  response.
+  against the 32 MiB limit, name and MIME metadata, and deleted after the
+  response. Extracted-media `expected_size` is advisory because extractor sizes
+  can be estimates or change during HLS remux; name/MIME mismatches still fail
+  with HTTP 409.
 - FFmpeg is optional. Without it, merged `video+audio` formats and HLS video
   formats are not offered. With FFmpeg installed, yt-dlp can remux HLS and merge
   selected video+audio locally; FFmpeg receives only local temporary files and
