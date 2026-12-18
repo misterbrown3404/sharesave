@@ -1,4 +1,5 @@
 """Process-shared, single-host abuse limits backed by transactional SQLite."""
+import os
 import sqlite3
 import time
 import uuid
@@ -79,3 +80,11 @@ class SharedQuota:
     def release(self, token):
         with self.transaction() as db:
             db.execute('DELETE FROM leases WHERE token=?', (token,))
+
+    def health(self):
+        if not os.path.isfile(self.path):
+            raise sqlite3.OperationalError('Quota store is missing.')
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            db.execute('SELECT 1 FROM events LIMIT 1').fetchone()
+            db.execute('SELECT 1 FROM leases LIMIT 1').fetchone()
+        return True

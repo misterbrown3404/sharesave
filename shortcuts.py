@@ -219,6 +219,37 @@ class ShortcutStore:
         if tempdir:
             self._safe_remove(tempdir)
 
+    def health(self):
+        db_ok = False
+        tmp_ok = False
+        try:
+            if os.path.isfile(self.db_path):
+                with closing(sqlite3.connect(self.db_path, timeout=2)) as db:
+                    db.execute('SELECT 1 FROM shortcut_jobs LIMIT 1').fetchone()
+                db_ok = True
+        except (sqlite3.Error, OSError):
+            db_ok = False
+        try:
+            root = Path(self.root)
+            tmp_ok = root.is_dir() and os.access(root, os.W_OK | os.X_OK | os.R_OK)
+        except OSError:
+            tmp_ok = False
+        return db_ok, tmp_ok
+
+    def counts(self):
+        if not os.path.isfile(self.db_path):
+            raise sqlite3.OperationalError('Shortcut store is missing.')
+        counts = {state: 0 for state in (
+            'queued', 'processing', 'ready', 'delivering', 'delivered', 'failed', 'expired',
+        )}
+        with closing(sqlite3.connect(self.db_path, timeout=2)) as db:
+            rows = db.execute('SELECT state, COUNT(*) FROM shortcut_jobs GROUP BY state').fetchall()
+        for state, count in rows:
+            key = str(state)
+            if key in counts:
+                counts[key] = int(count)
+        return counts
+
     def recover(self):
         """Clear interrupted jobs and orphaned staging directories after restart."""
         now = time.time()

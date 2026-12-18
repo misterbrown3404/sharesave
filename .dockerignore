@@ -7,6 +7,7 @@
 !resolver.py
 !ytdlp.py
 !shortcuts.py
+!observability.py
 !requirements.txt
 !web/
 !web/**

@@ -6,14 +6,15 @@ from typing import Optional
 from urllib.parse import urlsplit, urljoin, unquote, quote
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exception_handlers import request_validation_exception_handler, http_exception_handler
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from pydantic import BaseModel, Field, ConfigDict
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.staticfiles import StaticFiles
 from quotas import SharedQuota, QuotaExceeded
 from content import SUPPORTED_MIMES, DANGEROUS_EXTENSIONS, TEXT_MIMES, verify_prefix, stream_verifier
 from identity import trusted_networks, client_key
-import resolver, ytdlp, shortcuts
+import resolver, ytdlp, shortcuts, observability
 
 ROOT=Path(__file__).parent/'web'
 LIMIT=32*1024*1024
@@ -32,6 +33,7 @@ TRUSTED_PROXIES=trusted_networks(os.environ.get('SHARESAVE_TRUSTED_PROXY_IPS',''
 TRUSTED_CLIENT_HEADER=os.environ.get('SHARESAVE_TRUSTED_CLIENT_HEADER','').strip().lower()
 dns_slots=threading.BoundedSemaphore(DNS_WORKERS)
 dns_pool=ThreadPoolExecutor(max_workers=DNS_WORKERS,thread_name_prefix='sharesave-dns')
+metrics=observability.Metrics()
 app=FastAPI(title='ShareSave media resolver',docs_url=None,redoc_url=None)
 class Input(BaseModel):
     url: str=Field(min_length=8,max_length=4096)
@@ -430,6 +432,7 @@ def normalize_shortcut_error(error):
 
 @app.exception_handler(RequestValidationError)
 async def shortcut_validation_handler(request,error):
+    metrics.record_error('invalid_request')
     if not request.url.path.startswith('/api/shortcut'):
         return await request_validation_exception_handler(request,error)
     errors=error.errors();first=errors[0] if errors else {}
@@ -441,8 +444,14 @@ async def shortcut_validation_handler(request,error):
     return JSONResponse(status_code=422,headers={'Cache-Control':'no-store'},content={
         'ok':False,'status':'failed','error':{'code':'invalid_request','message':message}})
 
+@app.exception_handler(StarletteHTTPException)
+async def observed_http_error(request,error):
+    metrics.record_error(observability.http_error_code(error.status_code,error.detail))
+    return await http_exception_handler(request,error)
+
 @app.exception_handler(shortcuts.ShortcutFailure)
 async def shortcut_failure_handler(request,error):
+    metrics.record_error(error.code)
     status='expired' if error.status==410 else 'failed'
     content={'ok':False,'status':status,'error':{'code':error.code,'message':error.message}}
     if error.job_id:content['job_id']=error.job_id
@@ -619,6 +628,7 @@ def run_async_shortcut(job_id,peer,lease,raw,format_id):
         execute_shortcut_job(job_id,peer,lease,raw,format_id,deadline)
     except Exception as error:
         failure=normalize_shortcut_error(error)
+        metrics.record_error(failure.code)
         try:shortcut_store.set_failed(job_id,failure.status,failure.code,failure.message,failure.retry_after)
         except sqlite3.Error:pass
     finally:
@@ -737,16 +747,85 @@ def ios_config():
         'save_targets':['photos','files'],
         'note':'ShareSave stages and validates the file. Saving is performed by the Shortcut and cannot be verified by ShareSave.'})
 
+def ops_error(status,code,message,headers=None):
+    response_headers={'Cache-Control':'no-store'}
+    if headers:response_headers.update(headers)
+    return JSONResponse(status_code=status,headers=response_headers,content={
+        'ok':False,'status':'failed','error':{'code':code,'message':message}})
+
+@app.get('/healthz',include_in_schema=False)
+def healthz():
+    quota_state='ok';shortcut_state='ok';staging_state='ok'
+    try:quotas.health()
+    except (sqlite3.Error,OSError):quota_state='unavailable'
+    db_ok,tmp_ok=shortcut_store.health()
+    if not db_ok:shortcut_state='unavailable'
+    if not tmp_ok:staging_state='unavailable'
+    checks={'quota_store':quota_state,'shortcut_store':shortcut_state,'shortcut_staging':staging_state}
+    ok=all(value=='ok' for value in checks.values())
+    return JSONResponse(status_code=200 if ok else 503,headers={'Cache-Control':'no-store'},content={
+        'ok':ok,'status':'ok' if ok else 'degraded','service':'sharesave','checks':checks})
+
+@app.get('/api/ops/metrics',include_in_schema=False)
+def ops_metrics(request:Request):
+    token,error=observability.validate_ops_token(os.environ.get('SHARESAVE_OPS_TOKEN'))
+    if error:
+        metrics.record_error('misconfigured')
+        return ops_error(503,'misconfigured','Operations metrics need a valid SHARESAVE_OPS_TOKEN.')
+    if not token:
+        metrics.record_error('not_found')
+        return ops_error(404,'not_found','Not found.')
+    auth_headers=request.headers.getlist('authorization')
+    supplied=observability.authorization_token(auth_headers[0]) if len(auth_headers)==1 else None
+    if not observability.token_matches(supplied,token):
+        metrics.record_error('unauthorized')
+        return ops_error(401,'unauthorized','Valid operations bearer token required.',{'WWW-Authenticate':'Bearer'})
+    snapshot=metrics.snapshot()
+    quota_state='ok';shortcut_state='ok';staging_state='ok'
+    try:quotas.health()
+    except (sqlite3.Error,OSError):quota_state='unavailable'
+    db_ok,tmp_ok=shortcut_store.health()
+    if not db_ok:shortcut_state='unavailable'
+    if not tmp_ok:staging_state='unavailable'
+    try:job_counts=shortcut_store.counts()
+    except (sqlite3.Error,OSError):job_counts={}
+    url,ios_error=shortcuts.ios_shortcut_link()
+    snapshot.update({
+        'ok':True,
+        'service':'sharesave',
+        'generated_at':observability.iso_utc(time.time()),
+        'checks':{'quota_store':quota_state,'shortcut_store':shortcut_state,'shortcut_staging':staging_state},
+        'shortcut_jobs':job_counts,
+        'config':{
+            'public_base_configured':bool((os.environ.get('SHARESAVE_PUBLIC_BASE_URL') or '').strip()),
+            'ios_shortcut_configured':url is not None,
+            'ios_shortcut_error':ios_error is not None,
+            'trusted_client_header_configured':bool(TRUSTED_CLIENT_HEADER),
+            'trusted_proxy_networks_configured':bool(TRUSTED_PROXIES),
+            'ops_metrics_enabled':True,
+        },
+        'limits':{'max_file_bytes':LIMIT,'shortcut_slots':2},
+        'retention':'Process counters reset on restart. Shortcut job rows expire after their TTL and tombstones purge after a grace period. No URLs, hosts, clients, filenames or tokens are recorded.',
+    })
+    return JSONResponse(headers={'Cache-Control':'no-store'},content=snapshot)
+
 @app.get('/ios',include_in_schema=False)
 def ios_page():
     return FileResponse(ROOT/'ios.html',media_type='text/html')
 
 @app.middleware('http')
 async def headers(request,call_next):
-    response=await call_next(request);response.headers['Referrer-Policy']='no-referrer';response.headers['X-Content-Type-Options']='nosniff';response.headers['X-Frame-Options']='DENY';response.headers['Permissions-Policy']='camera=(), microphone=(), geolocation=()';response.headers['Content-Security-Policy']="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    started=time.perf_counter()
+    try:response=await call_next(request)
+    except Exception:
+        metrics.record_request(request.method,request.url.path,500,(time.perf_counter()-started)*1000)
+        metrics.record_error('server_error')
+        raise
+    response.headers['Referrer-Policy']='no-referrer';response.headers['X-Content-Type-Options']='nosniff';response.headers['X-Frame-Options']='DENY';response.headers['Permissions-Policy']='camera=(), microphone=(), geolocation=()';response.headers['Content-Security-Policy']="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     path=request.url.path
-    if path=='/ios' or path.startswith('/api/shortcut') or path.startswith('/api/ios'):
+    if path=='/ios' or path=='/healthz' or path.startswith('/api/shortcut') or path.startswith('/api/ios') or path.startswith('/api/ops'):
         response.headers.setdefault('Cache-Control','no-store')
+    metrics.record_request(request.method,path,response.status_code,(time.perf_counter()-started)*1000)
     return response
 @app.get('/share',include_in_schema=False)
 def share():return FileResponse(ROOT/'index.html',headers={'Cache-Control':'no-store'})
