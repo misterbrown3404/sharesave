@@ -160,6 +160,60 @@ def verify_gif_stream(doc, chunk=7, mime='image/gif'):
     check(b'', final=True)
 
 
+def jpeg_segment(marker, payload):
+    return b'\xff' + bytes([marker]) + struct.pack('>H', len(payload) + 2) + payload
+
+
+def jpeg_dqt(table_id=0, precision=0):
+    if precision:
+        values = b''.join(struct.pack('>H', 1 + index) for index in range(64))
+    else:
+        values = bytes(range(1, 65))
+    return jpeg_segment(0xDB, bytes([(precision << 4) | table_id]) + values)
+
+
+def jpeg_dht(table_class=0, table_id=0):
+    counts = bytes([1]) + bytes(15)
+    return jpeg_segment(0xC4, bytes([(table_class << 4) | table_id]) + counts + b'\x00')
+
+
+def jpeg_sof(width=8, height=6, precision=8, marker=0xC0,
+             components=((1, 0x11, 0), (2, 0x11, 0), (3, 0x11, 0))):
+    payload = bytes([precision]) + struct.pack('>HHB', height, width, len(components))
+    for component_id, sampling, table_id in components:
+        payload += bytes([component_id, sampling, table_id])
+    return jpeg_segment(marker, payload)
+
+
+def jpeg_sos(component_ids=(1, 2, 3), tables=(0x00, 0x11, 0x11),
+             ss=0, se=63, approx=0):
+    payload = bytes([len(component_ids)])
+    for component_id, table in zip(component_ids, tables):
+        payload += bytes([component_id, table])
+    return jpeg_segment(0xDA, payload + bytes([ss, se, approx]))
+
+
+def make_jpeg(width=8, height=6, precision=8, sof_marker=0xC0,
+              components=((1, 0x11, 0), (2, 0x11, 0), (3, 0x11, 0)),
+              scans=None, before=b'', scan_data=b'\x12\x34\xff\x00\x56'):
+    if scans is None:
+        scans = [(jpeg_sos(tuple(c[0] for c in components)), scan_data)]
+    out = (b'\xff\xd8' + before + jpeg_dqt(0) + jpeg_dht(0) + jpeg_dht(1, 0) +
+           jpeg_sof(width=width, height=height, precision=precision,
+                    marker=sof_marker, components=components))
+    for sos, data in scans:
+        out += sos + data
+    return out + b'\xff\xd9'
+
+
+def verify_jpeg_stream(doc, chunk=7, mime='image/jpeg'):
+    verify_prefix(mime, doc[:512])
+    check = stream_verifier(doc[:min(chunk, len(doc))], mime, len(doc))
+    for offset in range(min(chunk, len(doc)), len(doc), chunk):
+        check(doc[offset:offset + chunk])
+    check(b'', final=True)
+
+
 class ContentTests(unittest.TestCase):
     def test_matching_common_formats(self):
         cases = [
@@ -761,6 +815,152 @@ class ContentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'incomplete'):
             verify_gif_stream(make_gif(frames=[], extensions=b'\x21\xf9\x04\x00\x00',
                                        trailer=b''), chunk=7)
+
+    def test_jpeg_stream_verifier_accepts_valid_frames_tables_and_scans(self):
+        app0 = jpeg_segment(0xE0, b'JFIF\x00' + b'\x00' * 9)
+        comment = jpeg_segment(0xFE, b'comment')
+        empty_comment = jpeg_segment(0xFE, b'')
+        dri = jpeg_segment(0xDD, struct.pack('>H', 4))
+        compact = make_jpeg(
+            width=32, height=24, before=app0 + comment + empty_comment + dri,
+            scan_data=b'\x12\x34\xff\x00\x56\xff\xd0\x78\xff\xd7')
+        for split in range(len(compact) + 1):
+            with self.subTest(split=split):
+                check = stream_verifier(compact[:split], 'image/jpeg', len(compact))
+                check(compact[split:], final=True)
+        check = stream_verifier(b'', 'image/jpeg', len(compact))
+        for byte in compact:
+            check(bytes([byte]))
+        check(b'', final=True)
+        both_tables = (
+            jpeg_segment(0xDB, b'\x00' + bytes(range(1, 65)) +
+                         b'\x11' + b''.join(struct.pack('>H', index + 1) for index in range(64))) +
+            jpeg_segment(0xC4, b'\x00' + bytes([1]) + bytes(15) + b'\x00' +
+                         b'\x10' + bytes([1]) + bytes(15) + b'\x00'))
+        verify_jpeg_stream(make_jpeg(before=both_tables), chunk=1)
+        verify_jpeg_stream(make_jpeg(
+            precision=12, sof_marker=0xC1, components=((1, 0x11, 0),),
+            scans=[(jpeg_sos((1,), (0x00,)), b'\xff\x00\x01')]), chunk=3)
+        progressive = (
+            b'\xff\xd8' + jpeg_dqt(0) + jpeg_dht(0) + jpeg_dht(1, 0) +
+            jpeg_sof(marker=0xC2) +
+            jpeg_sos((1,), (0x00,), ss=0, se=0, approx=1) + b'abc\xff\x00' +
+            jpeg_dht(1, 0) +
+            jpeg_sos((1,), (0x10,), ss=1, se=63, approx=0) + b'\xff\xd0\xff\xd9')
+        verify_jpeg_stream(progressive, chunk=5)
+        verify_jpeg_stream(make_jpeg(width=16384, height=4096, components=((1, 0x11, 0),)), chunk=11)
+        verify_jpeg_stream(make_jpeg(components=((1, 0x22, 0), (2, 0x11, 0), (3, 0x11, 0))), chunk=64)
+
+    def test_jpeg_stream_verifier_rejects_malformed_and_unsupported_streams(self):
+        base = make_jpeg()
+        with self.assertRaisesRegex(ValueError, 'trailing data'):
+            verify_jpeg_stream(base + b'x', chunk=7)
+        for truncated in (base[:-1], base[:-2], base[:3]):
+            with self.subTest(length=len(truncated)):
+                with self.assertRaisesRegex(ValueError, 'incomplete'):
+                    verify_jpeg_stream(truncated, chunk=7)
+        with self.assertRaisesRegex(ValueError, 'segment extends beyond the file'):
+            verify_jpeg_stream(base[:25], chunk=7)
+        with self.assertRaisesRegex(ValueError, 'expected a marker prefix'):
+            verify_jpeg_stream(b'\xff\xd8' + jpeg_dqt(0) + b'X' + base[2:], chunk=7)
+        with self.assertRaisesRegex(ValueError, 'invalid stuffed marker byte'):
+            verify_jpeg_stream(b'\xff\xd8\xff\x00' + base[2:], chunk=7)
+        with self.assertRaisesRegex(ValueError, 'duplicate start marker'):
+            verify_jpeg_stream(b'\xff\xd8\xff\xd8' + base[2:], chunk=7)
+        with self.assertRaisesRegex(ValueError, 'unexpected restart marker'):
+            verify_jpeg_stream(b'\xff\xd8\xff\xd0' + base[2:], chunk=7)
+        for marker in (0xC3, 0xCC, 0xDC, 0xDE, 0xC8):
+            with self.subTest(marker=marker):
+                with self.assertRaisesRegex(ValueError, 'unsupported marker'):
+                    verify_jpeg_stream(b'\xff\xd8\xff' + bytes([marker]) + b'\x00\x02', chunk=7)
+        with self.assertRaisesRegex(ValueError, 'multiple frames'):
+            verify_jpeg_stream(
+                b'\xff\xd8' + jpeg_dqt(0) + jpeg_dht(0) + jpeg_sof() + jpeg_sof() +
+                jpeg_sos() + b'x\xff\xd9', chunk=7)
+        for sof in [
+            jpeg_segment(0xC0, b'\x08\x00\x03\x00\x04\x03'),
+            jpeg_segment(0xC0, b'\x08\x00\x03\x00\x04\x03' + b'\x01\x11\x00' * 4),
+        ]:
+            with self.subTest(sof=sof[:12]):
+                with self.assertRaisesRegex(ValueError, 'frame header length'):
+                    verify_jpeg_stream(b'\xff\xd8' + jpeg_dqt(0) + jpeg_dht(0) + sof +
+                                       jpeg_sos() + b'x\xff\xd9', chunk=7)
+        for width, height in [(0, 6), (8, 0), (16385, 1), (16384, 4097)]:
+            with self.subTest(width=width, height=height):
+                with self.assertRaisesRegex(ValueError, 'dimensions are unsupported or too large'):
+                    verify_jpeg_stream(make_jpeg(width=width, height=height), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'unsupported sample precision'):
+            verify_jpeg_stream(make_jpeg(precision=10), chunk=7)
+        for components in [
+            (), ((1, 0x11, 0), (2, 0x11, 0), (3, 0x11, 0), (4, 0x11, 0), (5, 0x11, 0)),
+        ]:
+            with self.subTest(count=len(components)):
+                with self.assertRaisesRegex(ValueError, 'unsupported component count'):
+                    verify_jpeg_stream(make_jpeg(components=components), chunk=7)
+        for components, message in [
+            (((1, 0x11, 0), (1, 0x11, 0)), 'duplicate frame components'),
+            (((1, 0x10, 0),), 'invalid component sampling'),
+            (((1, 0x51, 0),), 'invalid component sampling'),
+            (((1, 0x11, 4),), 'invalid quantization table id'),
+        ]:
+            with self.subTest(components=components):
+                with self.assertRaisesRegex(ValueError, message):
+                    verify_jpeg_stream(make_jpeg(components=components), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'empty quantization table'):
+            verify_jpeg_stream(make_jpeg(before=jpeg_segment(0xDB, b'')), chunk=7)
+        for payload in [b'\x20' + bytes(64), b'\x04' + bytes(64)]:
+            with self.subTest(dqt=payload[:1]):
+                with self.assertRaisesRegex(ValueError, 'invalid quantization table header'):
+                    verify_jpeg_stream(make_jpeg(before=jpeg_segment(0xDB, payload)), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'invalid quantization table length'):
+            verify_jpeg_stream(make_jpeg(before=jpeg_segment(0xDB, b'\x00' + bytes(63))), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'empty Huffman table'):
+            verify_jpeg_stream(make_jpeg(before=jpeg_segment(0xC4, b'')), chunk=7)
+        for payload in [b'\x20\x01' + bytes(15) + b'\x00', b'\x04\x01' + bytes(15) + b'\x00',
+                        b'\x00' + bytes(16), b'\x00\x64' + bytes(15) + b'\x00']:
+            with self.subTest(dht=payload[:2]):
+                with self.assertRaisesRegex(ValueError, 'invalid Huffman table'):
+                    verify_jpeg_stream(make_jpeg(before=jpeg_segment(0xC4, payload)), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'invalid restart interval'):
+            verify_jpeg_stream(make_jpeg(before=jpeg_segment(0xDD, b'\x00')), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'segment extends beyond the file'):
+            verify_jpeg_stream(b'\xff\xd8\xff\xe0' + struct.pack('>H', 500) + b'x', chunk=7)
+        with self.assertRaisesRegex(ValueError, 'invalid segment length'):
+            verify_jpeg_stream(b'\xff\xd8\xff\xe0\x00\x01' + b'\xff\xd9', chunk=7)
+        with self.assertRaisesRegex(ValueError, 'scan data before its frame header'):
+            verify_jpeg_stream(b'\xff\xd8' + jpeg_dqt(0) + jpeg_sos() + b'x\xff\xd9', chunk=7)
+        with self.assertRaisesRegex(ValueError, 'missing a frame or scan'):
+            verify_jpeg_stream(make_jpeg(scans=[]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'missing a frame or scan'):
+            verify_jpeg_stream(b'\xff\xd8\xff\xd9', chunk=7)
+        for payload in [
+            b'\x01\x01\x00\x00',
+            b'\x00\x00\x3f\x00',
+            b'\x01\x01\x00\x00\x3f\x00\x3f',
+        ]:
+            with self.subTest(sos=payload[:3]):
+                with self.assertRaisesRegex(ValueError, 'invalid scan header length'):
+                    verify_jpeg_stream(make_jpeg(scans=[
+                        (jpeg_segment(0xDA, payload), b'x')]), chunk=7)
+        for ids, tables in [((9,), (0x00,)), ((1, 1), (0x00, 0x00))]:
+            with self.subTest(ids=ids):
+                with self.assertRaisesRegex(ValueError, 'unknown or duplicate component'):
+                    verify_jpeg_stream(make_jpeg(scans=[
+                        (jpeg_sos(ids, tables), b'x')]), chunk=7)
+        with self.assertRaisesRegex(ValueError, 'invalid Huffman table selector'):
+            verify_jpeg_stream(make_jpeg(scans=[
+                (jpeg_sos((1,), (0x40,)), b'x')]), chunk=7)
+        for kwargs in [{'ss': 10, 'se': 5}, {'ss': 0, 'se': 64}, {'approx': 0xE0},
+                       {'approx': 0x0E}]:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaisesRegex(ValueError, 'invalid scan spectral parameters'):
+                    verify_jpeg_stream(make_jpeg(scans=[
+                        (jpeg_sos((1,), (0x00,), **kwargs), b'x')]), chunk=7)
+        for data in [b'abc\xff\xc8', b'abc\xff\xd8', b'abc\xff\x00\xff\xd9']:
+            with self.subTest(data=data):
+                with self.assertRaises(ValueError):
+                    verify_jpeg_stream(make_jpeg(scans=[
+                        (jpeg_sos(), data)]), chunk=7)
 
 
 if __name__ == '__main__':

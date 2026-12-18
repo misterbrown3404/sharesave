@@ -1,6 +1,6 @@
 """Small, explicit file-signature gate for the direct-file relay.
 
-Checks container headers, JSON syntax, CSV structure and ZIP/OOXML/GZIP/TAR/PNG/GIF
+Checks container headers, JSON syntax, CSV structure and ZIP/OOXML/GZIP/TAR/PNG/GIF/JPEG
 containers; not safety, semantics or malware status.
 """
 import codecs, re, struct, zlib
@@ -399,6 +399,279 @@ class GIFStreamVerifier:
         if image:
             self.image_has_data = True
         return True
+
+
+JPEG_SOF_MARKERS = {0xC0, 0xC1, 0xC2}
+JPEG_MAX_DIMENSION = 16384
+JPEG_MAX_PIXELS = 64 * 1024 * 1024
+
+
+class JPEGStreamVerifier:
+    """Incremental Huffman JPEG marker, frame, table and scan-structure check.
+
+    Validates single-frame baseline/extended-sequential/progressive JPEG
+    streams: SOI, length-bounded marker segments, DQT/DHT/DRI structure, one
+    SOF with dimensions/component/quantization bounds, SOS component and
+    spectral parameters, entropy-coded scan framing (byte stuffing and restart
+    markers), EOI and no trailing bytes. Compressed scan data is not decoded
+    and image pixels are not verified.
+    """
+    def __init__(self, total_size):
+        self.total_size = total_size
+        self.buf = bytearray()
+        self.consumed = 0
+        self.state = 'start'
+        self.done = False
+        self.seg_marker = 0
+        self.seg_validated = False
+        self.seg_after = 'markers'
+        self.seg_remaining = 0
+        self.seg_collect = None
+        self.seen_sof = False
+        self.seen_sos = False
+        self.components = set()
+
+    def feed(self, data, final=False):
+        if data:
+            if self.done:
+                raise ValueError('JPEG response has trailing data.')
+            if self.consumed + len(self.buf) + len(data) > self.total_size:
+                raise ValueError('JPEG response has trailing data or an unexpected length.')
+            self.buf.extend(data)
+        self._drain()
+        if final and not self.done:
+            raise ValueError('JPEG response is incomplete.')
+
+    def _take(self, count):
+        data = bytes(self.buf[:count])
+        del self.buf[:count]
+        self.consumed += count
+        return data
+
+    def _drain(self):
+        while True:
+            if self.state == 'done':
+                if self.buf or self.consumed != self.total_size:
+                    raise ValueError('JPEG response has trailing data or an unexpected length.')
+                return
+            if self.state == 'start':
+                if len(self.buf) < 2:
+                    return
+                if self._take(2) != b'\xff\xd8':
+                    raise ValueError('JPEG response has an invalid start marker.')
+                self.state = 'markers'
+                continue
+            if self.state == 'markers':
+                if not self.buf:
+                    return
+                if self.buf[0] != 0xFF:
+                    raise ValueError('JPEG response expected a marker prefix.')
+                self._take(1)
+                self.state = 'marker_code'
+                continue
+            if self.state == 'marker_code':
+                if not self.buf:
+                    return
+                code = self.buf[0]
+                self._take(1)
+                if code == 0xFF:
+                    continue
+                if code == 0x00:
+                    raise ValueError('JPEG response has an invalid stuffed marker byte.')
+                self._marker(code)
+                continue
+            if self.state == 'segment_length':
+                if len(self.buf) < 2:
+                    return
+                length = struct.unpack('>H', self._take(2))[0]
+                if length < 2:
+                    raise ValueError('JPEG response has an invalid segment length.')
+                self.seg_remaining = length - 2
+                if self.consumed + self.seg_remaining > self.total_size:
+                    raise ValueError('JPEG response segment extends beyond the file.')
+                self.seg_collect = bytearray() if self.seg_validated else None
+                self.state = 'segment_data'
+                continue
+            if self.state == 'segment_data':
+                if self.seg_collect is not None:
+                    if len(self.buf) < self.seg_remaining:
+                        return
+                    self.seg_collect.extend(self._take(self.seg_remaining))
+                    self.seg_remaining = 0
+                    self._validate_segment(bytes(self.seg_collect))
+                    self.seg_collect = None
+                    self.state = self.seg_after
+                    continue
+                if self.seg_remaining == 0:
+                    self.state = self.seg_after
+                    continue
+                if not self.buf:
+                    return
+                take = min(len(self.buf), self.seg_remaining)
+                self._take(take)
+                self.seg_remaining -= take
+                if self.seg_remaining == 0:
+                    self.state = self.seg_after
+                continue
+            if self.state == 'scan':
+                if not self.buf:
+                    return
+                index = self.buf.find(0xFF)
+                if index < 0:
+                    self._take(len(self.buf))
+                    return
+                if index:
+                    self._take(index)
+                    continue
+                self._take(1)
+                self.state = 'scan_ff'
+                continue
+            if self.state == 'scan_ff':
+                if not self.buf:
+                    return
+                code = self.buf[0]
+                self._take(1)
+                if code == 0x00 or 0xD0 <= code <= 0xD7:
+                    self.state = 'scan'
+                    continue
+                if code == 0xFF:
+                    continue
+                self._marker(code)
+                continue
+            raise ValueError('JPEG response has an invalid state.')
+
+    def _marker(self, code):
+        if code == 0xD9:
+            if not self.seen_sof or not self.seen_sos:
+                raise ValueError('JPEG response is missing a frame or scan.')
+            self.state = 'done'
+            self.done = True
+            return
+        if code == 0xD8:
+            raise ValueError('JPEG response has a duplicate start marker.')
+        if 0xD0 <= code <= 0xD7:
+            raise ValueError('JPEG response has an unexpected restart marker.')
+        if code in JPEG_SOF_MARKERS:
+            if self.seen_sof:
+                raise ValueError('JPEG response contains multiple frames.')
+            self.seg_marker = code
+            self.seg_validated = True
+            self.seg_after = 'markers'
+            self.state = 'segment_length'
+            return
+        if code == 0xDA:
+            if not self.seen_sof:
+                raise ValueError('JPEG response has scan data before its frame header.')
+            self.seg_marker = code
+            self.seg_validated = True
+            self.seg_after = 'scan'
+            self.state = 'segment_length'
+            return
+        if code in (0xDB, 0xC4, 0xDD):
+            self.seg_marker = code
+            self.seg_validated = True
+            self.seg_after = 'markers'
+            self.state = 'segment_length'
+            return
+        if code == 0xFE or 0xE0 <= code <= 0xEF:
+            self.seg_marker = code
+            self.seg_validated = False
+            self.seg_after = 'markers'
+            self.state = 'segment_length'
+            return
+        raise ValueError('JPEG response uses an unsupported marker.')
+
+    def _validate_segment(self, data):
+        marker = self.seg_marker
+        if marker in JPEG_SOF_MARKERS:
+            if len(data) < 6:
+                raise ValueError('JPEG response has an invalid frame header length.')
+            precision = data[0]
+            height, width = struct.unpack('>HH', data[1:5])
+            count = data[5]
+            if len(data) != 6 + 3 * count:
+                raise ValueError('JPEG response has an invalid frame header length.')
+            if precision not in (8, 12):
+                raise ValueError('JPEG response has an unsupported sample precision.')
+            if (width == 0 or height == 0 or width > JPEG_MAX_DIMENSION or
+                    height > JPEG_MAX_DIMENSION or width * height > JPEG_MAX_PIXELS):
+                raise ValueError('JPEG response dimensions are unsupported or too large.')
+            if not 1 <= count <= 4:
+                raise ValueError('JPEG response has an unsupported component count.')
+            components = set()
+            for index in range(count):
+                component_id = data[6 + 3 * index]
+                sampling = data[7 + 3 * index]
+                table_id = data[8 + 3 * index]
+                horizontal = sampling >> 4
+                vertical = sampling & 15
+                if component_id in components:
+                    raise ValueError('JPEG response has duplicate frame components.')
+                if not (1 <= horizontal <= 4 and 1 <= vertical <= 4):
+                    raise ValueError('JPEG response has invalid component sampling factors.')
+                if table_id > 3:
+                    raise ValueError('JPEG response has an invalid quantization table id.')
+                components.add(component_id)
+            self.components = components
+            self.seen_sof = True
+        elif marker == 0xDB:
+            if not data:
+                raise ValueError('JPEG response has an empty quantization table segment.')
+            offset = 0
+            while offset < len(data):
+                info = data[offset]
+                offset += 1
+                precision = info >> 4
+                table_id = info & 15
+                if precision not in (0, 1) or table_id > 3:
+                    raise ValueError('JPEG response has an invalid quantization table header.')
+                size = 128 if precision else 64
+                if offset + size > len(data):
+                    raise ValueError('JPEG response has an invalid quantization table length.')
+                offset += size
+        elif marker == 0xC4:
+            if not data:
+                raise ValueError('JPEG response has an empty Huffman table segment.')
+            offset = 0
+            while offset < len(data):
+                if offset + 17 > len(data):
+                    raise ValueError('JPEG response has an invalid Huffman table length.')
+                info = data[offset]
+                offset += 1
+                table_class = info >> 4
+                table_id = info & 15
+                if table_class > 1 or table_id > 3:
+                    raise ValueError('JPEG response has an invalid Huffman table header.')
+                counts = data[offset:offset + 16]
+                offset += 16
+                symbols = sum(counts)
+                if symbols == 0 or symbols > 256 or offset + symbols > len(data):
+                    raise ValueError('JPEG response has an invalid Huffman table length.')
+                offset += symbols
+        elif marker == 0xDD:
+            if len(data) != 2:
+                raise ValueError('JPEG response has an invalid restart interval segment.')
+        elif marker == 0xDA:
+            if len(data) < 4:
+                raise ValueError('JPEG response has an invalid scan header length.')
+            count = data[0]
+            if not 1 <= count <= 4 or len(data) != 4 + 2 * count:
+                raise ValueError('JPEG response has an invalid scan header length.')
+            selectors = set()
+            for index in range(count):
+                component_id = data[1 + 2 * index]
+                tables = data[2 + 2 * index]
+                if component_id not in self.components or component_id in selectors:
+                    raise ValueError('JPEG response scan references an unknown or duplicate component.')
+                selectors.add(component_id)
+                if (tables >> 4) > 3 or (tables & 15) > 3:
+                    raise ValueError('JPEG response has an invalid Huffman table selector.')
+            ss, se, approximation = data[1 + 2 * count:]
+            ah = approximation >> 4
+            al = approximation & 15
+            if ss > se or se > 63 or ah > 13 or al > 13:
+                raise ValueError('JPEG response has invalid scan spectral parameters.')
+            self.seen_sos = True
 
 
 def _tar_octal(field, label):
@@ -1445,6 +1718,10 @@ def stream_verifier(prefix, mime, total_size):
         return check.feed
     if mime == 'image/gif':
         check = GIFStreamVerifier(total_size)
+        check.feed(prefix)
+        return check.feed
+    if mime == 'image/jpeg':
+        check = JPEGStreamVerifier(total_size)
         check.feed(prefix)
         return check.feed
     return None

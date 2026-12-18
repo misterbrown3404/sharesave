@@ -32,6 +32,13 @@ def make_gif(payload=b'abc'):
         part=payload[i:i+255];blocks+=bytes([len(part)])+part
     return (b'GIF89a'+struct.pack('<HHBBB',2,2,0x80,0,0)+b'\x00'*6+
             b'\x2c'+struct.pack('<HHHHB',0,0,2,2,0)+b'\x02'+blocks+b'\x00\x3b')
+def make_jpeg(payload=b'abc'):
+    def seg(marker,data):return b'\xff'+bytes([marker])+struct.pack('>H',len(data)+2)+data
+    dqt=seg(0xdb,b'\x00'+bytes(range(1,65)))
+    dht=seg(0xc4,b'\x00'+bytes([1])+bytes(15)+b'\x00')
+    sof=seg(0xc0,b'\x08\x00\x02\x00\x02\x01\x01\x11\x00')
+    sos=seg(0xda,b'\x01\x01\x00\x00\x3f\x00')
+    return b'\xff\xd8'+dqt+dht+sof+sos+payload+b'\xff\xd9'
 class Tests(unittest.TestCase):
     def setUp(self):
         self.tempdir=tempfile.TemporaryDirectory()
@@ -544,6 +551,49 @@ class Tests(unittest.TestCase):
         with patch('server.source',return_value=(con,r,meta)):
             with self.assertRaises(Exception):
                 TestClient(server.app).post('/api/file',json={'url':'https://example.com/b.gif'})
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_valid_jpeg_transfer_including_split_prefix(self):
+        small=make_jpeg()
+        con=MagicMock();r=MagicMock();r.read1.return_value=small
+        meta={'name':'a.jpg','size':len(small),'host':'example.com','mime':'image/jpeg'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.jpg'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,small)
+        self.assertEqual(res.headers['x-sharesave-mime'],'image/jpeg')
+        body=make_jpeg(bytes(range(200))*4)
+        self.assertGreater(len(body),512)
+        prefix,chunk=body[:512],body[512:]
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'b.jpg','size':len(body),'host':'example.com','mime':'image/jpeg'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/b.jpg'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,body)
+        self.assertEqual(res.headers['content-length'],str(len(body)))
+        con.close.assert_called()
+    def test_invalid_jpeg_prefix_rejected_before_headers(self):
+        body=make_jpeg()[:-1]
+        con=MagicMock();r=MagicMock();r.read1.return_value=body
+        meta={'name':'a.jpg','size':len(body),'host':'example.com','mime':'image/jpeg'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.jpg'})
+        self.assertEqual(res.status_code,422)
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_streamed_jpeg_failure_aborts_and_releases(self):
+        body=make_jpeg(bytes(range(200))*4)
+        self.assertGreater(len(body),512)
+        body=body[:-2]+b'\xff\xd8'
+        prefix,chunk=body[:512],body[512:]
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'b.jpg','size':len(body),'host':'example.com','mime':'image/jpeg'}
+        with patch('server.source',return_value=(con,r,meta)):
+            with self.assertRaises(Exception):
+                TestClient(server.app).post('/api/file',json={'url':'https://example.com/b.jpg'})
         con.close.assert_called()
         with server.quotas.transaction() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
