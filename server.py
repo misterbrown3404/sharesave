@@ -299,9 +299,9 @@ def media_file(data,request,token,deadline):
             raise resolver_error(error)
         tempdir=item['tempdir'];path=Path(item['path'])
         meta={'name':item['name'],'host':urlsplit(data.url).hostname or 'media','size':item['size'],'mime':item['mime']}
+        # Extractor sizes are advisory (HLS/merged output size can differ after remux).
         if ((data.expected_name is not None and data.expected_name!=meta['name']) or
-            (data.expected_mime is not None and data.expected_mime!=meta['mime']) or
-            (data.expected_size is not None and data.expected_size!=meta['size'])):
+            (data.expected_mime is not None and data.expected_mime!=meta['mime'])):
             raise HTTPException(409,'The file changed since inspection. Inspect the link again.')
         if meta['mime'] not in SUPPORTED_MIMES:
             raise HTTPException(422,detail={'code':'unsupported_container','message':'The extracted media container is not supported.'})

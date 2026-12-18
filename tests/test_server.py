@@ -1036,6 +1036,19 @@ class Tests(unittest.TestCase):
         with server.quotas.transaction() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
 
+    def test_media_file_advisory_size_and_stale_name(self):
+        info=self.media_info()
+        download=self.fake_media_download()
+        payload={'url':'https://www.facebook.com/share/v/abc/','format_id':'hd',
+                 'expected_name':'sharesave-facebook.mp4','expected_mime':'video/mp4','expected_size':999}
+        res,mocked=self.post_media_file(payload,info,download)
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.headers['content-length'],'20')
+        for path in self.media_tempdirs:self.assertFalse(os.path.exists(path))
+        stale=dict(payload,expected_mime='audio/mp4')
+        res,mocked=self.post_media_file(stale,info,download)
+        self.assertEqual(res.status_code,409)
+
     def test_media_file_invalid_content_cleans_tempdir(self):
         info=self.media_info()
         download=self.fake_media_download(content=b'<html>not media</html>')
