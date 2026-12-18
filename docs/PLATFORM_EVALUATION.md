@@ -106,12 +106,29 @@ default; the install button remains disabled until an operator configures a
 validated iCloud Shortcut link. Physical-iPhone testing and the final OS save
 remain unverified.
 
-Live endpoint verification from the Railway deployment and the results of any
-direct/media Shortcut downloads are recorded in the deployment notes. Platform
-support/error behavior for Facebook, Instagram, Streamable, SoundCloud and
-other sources remains exactly as recorded above; Shortcut requests receive the
-same honest JSON errors (for example `extraction_failed` or
-`login_required`) when extraction fails.
+The Railway test deployment (commit `84ef723`, deployment
+`966068c9-d331-4aa0-9475-c6ef0058c02e` observed `SUCCESS`) was checked live on
+18 December 2026 with `SHARESAVE_PUBLIC_BASE_URL=https://sharesave-production.up.railway.app`
+and `SHARESAVE_SHORTCUT_DB=/data/sharesave-shortcuts.sqlite3`; no iCloud
+Shortcut link is configured (`configured:false`, install button disabled).
+Sync direct-file staging (Python `LICENSE`, 13,804 bytes, `text/plain`,
+`save_to:files`) returned a public download URL, exact bytes and attachment
+headers, then 410 on reuse, 404 for an unknown token and 410 for delivered job
+status. Async polling (`async:true`) worked for the Python logo PNG (15,770
+bytes, `image/png`, `save_to:photos`) and Streamable `https://streamable.com/moo`
+(`sharesave-streamable.mp4`, 3,044,857 bytes, `video/mp4`, `save_to:photos`,
+kind `media`, valid `ftyp`), serving once with subsequent 410; a failed async
+image probe returned an honest failed job (422 `unavailable`) and a request
+burst hit 429. Structured 400 `invalid_url` and 422 `invalid_request` responses,
+`/ios` headers/content and `/api/ios/config` unconfigured state were also
+verified. This does not add platform coverage, does not verify the final
+Photos/Files save and is not a physical-iPhone test. Platform support/error
+behavior for Facebook, Instagram, Streamable, SoundCloud and other sources
+remains exactly as recorded above; Shortcut requests receive the same honest
+JSON errors (for example `extraction_failed`, `login_required` or `unavailable`)
+when extraction fails. Staged-file/expiry cleanup is covered by deterministic
+store tests; live expiry timing and volume persistence across redeploys were not
+directly observed.
 
 ## Reproduce
 
