@@ -134,16 +134,19 @@ first listed public `mastodon.social` attachment, or selected extracted media)
 in a private temporary directory and returns a short-lived, single-use,
 peer-bound download link; it never claims iOS completed a Photos/Files save.
 The `/ios` page documents the exact Shortcut actions and optional `async: true`
-polling. `SHARESAVE_IOS_SHORTCUT_URL` is unset/no shortcut link is published by
-default; the install button remains disabled until an operator configures a
-validated iCloud Shortcut link. Physical-iPhone testing and the final OS save
+polling. `SHARESAVE_IOS_SHORTCUT_URL` is unset by default; the install button
+remains disabled until an operator configures a validated iCloud Shortcut link.
+On 18 December 2026 the operator supplied the published link
+`https://www.icloud.com/shortcuts/19159c5c8b31413f92605b40b3f31967` for the Railway
+private test (recorded below); physical-iPhone testing and the final OS save
 remain unverified.
 
 The Railway test deployment (commit `84ef723`, deployment
 `966068c9-d331-4aa0-9475-c6ef0058c02e` observed `SUCCESS`) was checked live on
 18 December 2026 with `SHARESAVE_PUBLIC_BASE_URL=https://sharesave-production.up.railway.app`
-and `SHARESAVE_SHORTCUT_DB=/data/sharesave-shortcuts.sqlite3`; no iCloud
-Shortcut link is configured (`configured:false`, install button disabled).
+and `SHARESAVE_SHORTCUT_DB=/data/sharesave-shortcuts.sqlite3`; at the time of
+those checks no iCloud Shortcut link was configured (`configured:false`, install
+button disabled).
 Sync direct-file staging (Python `LICENSE`, 13,804 bytes, `text/plain`,
 `save_to:files`) returned a public download URL, exact bytes and attachment
 headers, then 410 on reuse, 404 for an unknown token and 410 for delivered job
@@ -162,6 +165,24 @@ JSON errors (for example `extraction_failed`, `login_required` or `unavailable`)
 when extraction fails. Staged-file/expiry cleanup is covered by deterministic
 store tests; live expiry timing and volume persistence across redeploys were not
 directly observed.
+
+### Operator-supplied iCloud link check (18 December 2026)
+
+After the operator supplied the published Shortcut link
+`https://www.icloud.com/shortcuts/19159c5c8b31413f92605b40b3f31967`, Railway service variable
+`SHARESAVE_IOS_SHORTCUT_URL` was set and deployment
+`e4860aeb-f8d1-4f0a-9923-c5aa7bbd424f` (commit `43f8d88`) was observed
+`SUCCESS`. Live `GET /api/ios/config` returned HTTP 200 with `no-store` and
+`{"configured":true,"shortcut_url":"https://www.icloud.com/shortcuts/19159c5c8b31413f92605b40b3f31967","configuration_error":null,"api_endpoint":"/api/shortcut/download","method":"POST","async_supported":true,"link_ttl_seconds":600,"max_bytes":33554432,"save_targets":["photos","files"],...}`.
+`GET /ios` returned HTTP 200 with `no-store`; a headless Chrome run after the
+config fetch showed the install anchor without `aria-disabled`/`is-disabled`,
+with `href` set to the iCloud link and status text `Install link configured ·
+temporary downloads expire after 10 min. Opens iCloud in the Shortcuts app;
+review every action before adding.`. The iCloud URL returned HTTP 200 and
+headless Chrome loaded the Shortcut page named “Sharesave” with the not-found
+panel hidden. No code changed; 190 tests still pass. Physical-iPhone
+installation, permission prompts, Share Sheet behavior and the final
+Photos/Files save remain unverified.
 
 ## Reproduce
 
