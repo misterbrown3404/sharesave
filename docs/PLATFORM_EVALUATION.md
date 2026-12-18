@@ -184,6 +184,45 @@ panel hidden. No code changed; 190 tests still pass. Physical-iPhone
 installation, permission prompts, Share Sheet behavior and the final
 Photos/Files save remain unverified.
 
+### Published Shortcut record inspection (18 December 2026)
+
+The iCloud public record endpoint
+`https://www.icloud.com/shortcuts/api/records/19159c5c8b31413f92605b40b3f31967`
+returned record JSON and the `shortcut.shortcut` asset (1,764-byte binary plist,
+`signingStatus: APPROVED`, `WFWorkflowClientVersion: 4042.0.4`). Decoding with
+`plistlib` showed five actions:
+
+1. `is.workflow.actions.getitemfromlist` — first item of `ExtensionInput`.
+2. `is.workflow.actions.urlencode` — URL-encode the first shared input.
+3. `is.workflow.actions.detect.link` — pass the encoded text through Detect Link.
+4. `is.workflow.actions.url` — build `https://sharesave-production.up.railway.app/share?url=<encoded input>`.
+5. `is.workflow.actions.openurl` — open that URL in the browser.
+
+This is a web-share flow that opens ShareSave's SPA `/share` route and hands
+off to browser saving; it is not the `/api/shortcut/download` async/API recipe
+described on `/ios` and it does not itself save to Photos/Files. Republishing a
+replacement requires the operator's Apple ID and Shortcuts app (no CLI/API
+publish or overwrite of the existing iCloud link ID). `/ios`, `/ios.js`, Setup
+copy and docs were corrected to state this; service worker cache bumped to
+`sharesave-shell-v8`. No physical-iPhone test was performed.
+
+### Merged FFmpeg video+audio live check (18 December 2026, local real server)
+
+With a temporary static FFmpeg 7.1 binary (`SHARESAVE_FFMPEG`), the local real
+FastAPI server resolved the live HLS source
+`https://storage.googleapis.com/shaka-demo-assets/angel-one-hls/hls.m3u8`
+(`yt-dlp -J` showed 60 s duration, video-only 482/784/1146/1410/1824 and
+audio-only `default-audio-group-stream_4..9`). `resolver.normalize_metadata`
+produced five merged `video + audio` choices (144p, 240p, 360p, 480p, 576p) and
+four audio-only choices. `POST /api/file` for
+`482+default-audio-group-stream_4` returned HTTP 200 after 38.08 s with
+`Content-Length: 1715782` matching the received bytes, `X-ShareSave-Name:
+sharesave-generic.mp4`, `X-ShareSave-Mime: video/mp4`, `ftypisom` header, and
+FFmpeg reported 60 s H.264 192×144 video plus AAC stereo audio. Temporary
+staging was cleaned up. `POST /api/file` for the 480p merged choice returned
+HTTP 504 timeout at the 45-second deadline. No Railway live merged probe or
+browser media auto-download was run.
+
 ## Reproduce
 
 The probes used the same public URLs listed above through

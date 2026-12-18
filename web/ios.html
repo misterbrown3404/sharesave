@@ -34,7 +34,7 @@
       <div class="install-box">
         <a class="primary lime install-btn is-disabled" id="shortcut-install" aria-disabled="true">Install iPhone Shortcut</a>
         <p class="install-status" id="install-status" role="status" aria-live="polite">Loading the configured installation link…</p>
-        <p class="micro">The iCloud link is configured by the server operator with <code>SHARESAVE_IOS_SHORTCUT_URL</code>. This page never invents a shortcut link. The published Shortcut may predate the upgraded recipe below — review its actions, or republish a replacement and update the operator link. Only install a Shortcut you trust.</p>
+        <p class="micro">The iCloud link is configured by the server operator with <code>SHARESAVE_IOS_SHORTCUT_URL</code>. This page never invents a shortcut link. The currently published link is a five-action web-share Shortcut that encodes the first shared input and opens <code>/share?url=…</code> in the browser; it does not call the API recipe below or save directly to Photos/Files. To use that recipe, build it in Shortcuts and have the operator replace the link. Only install a Shortcut you trust.</p>
       </div>
       <p class="micro" id="device-note">Device guidance loads with JavaScript.</p>
     </div>
@@ -90,7 +90,7 @@
         </div>
         <span class="step-tag">Step 1</span>
         <h3>Add the Shortcut</h3>
-        <p>On your iPhone, tap <strong>Install iPhone Shortcut</strong> at the top of this page. Review the actions in the Shortcuts app, then tap <strong>Add Shortcut</strong>. If the configured Shortcut uses an older recipe, build or duplicate a Shortcut from the updated sequence below. If iOS marks the link untrusted, enable <em>Allow Untrusted Shortcuts</em> in Settings → Shortcuts only when you trust the operator.</p>
+        <p>On your iPhone, tap <strong>Install iPhone Shortcut</strong> at the top of this page. Review the actions in the Shortcuts app, then tap <strong>Add Shortcut</strong>. The currently published link opens ShareSave’s web-share flow in the browser, not the API recipe below; to save directly to Photos or Files, build the Shortcut from the updated sequence below and have the operator publish it. If iOS marks the link untrusted, enable <em>Allow Untrusted Shortcuts</em> in Settings → Shortcuts only when you trust the operator.</p>
       </article>
       <article class="step-card">
         <div class="illo" aria-hidden="true">
@@ -134,7 +134,7 @@
         </div>
         <span class="step-tag">Step 4</span>
         <h3>Review and save</h3>
-        <p>Share a permitted public link. The Shortcut posts the first shared URL, polls the job until the validated file is ready, downloads the temporary single-use file, and branches on the returned destination: videos and images go to <strong>Save to Photo Album</strong>; other files go to <strong>Save File</strong> in Files. A success notification appears only after that Save action completes; failures send an alert/notification and stop before saving.</p>
+        <p>With the API recipe below, share a permitted public link. The Shortcut posts the first shared URL, polls the job until the validated file is ready, downloads the temporary single-use file, and branches on the returned destination: videos and images go to <strong>Save to Photo Album</strong>; other files go to <strong>Save File</strong> in Files. A success notification appears only after that Save action completes; failures send an alert/notification and stop before saving. The currently published web-share Shortcut instead opens ShareSave in the browser, where saving follows the web app’s browser handoff.</p>
       </article>
     </div>
   </section>
@@ -146,7 +146,8 @@
     </div>
     <div class="ios-two-col">
       <article class="card">
-        <h3>Use it on an iPhone</h3>
+        <h3>Use the API Shortcut on an iPhone</h3>
+        <p class="micro">These steps describe the API recipe below. The currently published Shortcut opens ShareSave’s web-share flow instead: share a link, the browser opens the Download page and hands the file to your browser; ShareSave cannot confirm where the browser saved it.</p>
         <ol class="steps">
           <li>Open the public page or file link in Safari (or the app that contains the link).</li>
           <li>Tap <strong>Share</strong>, then choose the ShareSave Shortcut from the Share Sheet.</li>
@@ -157,7 +158,7 @@
         <p class="micro">If a source asks for a login, is private, is DRM-protected, is a playlist or live stream, or is not supported by the extractor, the API returns an honest error, the Shortcut notifies you with the message and stops before saving anything.</p>
       </article>
       <article class="card">
-        <h3>What the Share Sheet saves</h3>
+        <h3>What the API Shortcut saves</h3>
         <ul class="check-list">
           <li><strong>Direct files:</strong> permitted public HTTPS links with a validated type, size and complete stream checks.</li>
           <li><strong>Public Mastodon media:</strong> public <code>mastodon.social</code> statuses; the Shortcut saves the first listed attachment.</li>
@@ -177,6 +178,7 @@
     <article class="card recipe">
       <h3>Shortcut details</h3>
       <p>Enable <strong>Show in Share Sheet</strong> and receive <strong>URLs</strong>. Name it “ShareSave to Photos or Files”. This recipe uses the asynchronous endpoint so large files never hit the 45-second staging deadline or freeze the Share Sheet extension.</p>
+      <p class="micro"><strong>Currently published link:</strong> inspected from the published record, it is a five-action web-share Shortcut: <em>Get Item from List</em> (first Extension Input) → <em>URL Encode</em> → <em>Detect Link</em> → <em>URL</em> <code>https://sharesave-production.up.railway.app/share?url=…</code> → <em>Open URLs</em>. It opens the web app and does not implement the API polling/Save recipe below; the file is handed to the browser and the final save is unconfirmed.</p>
       <ol class="steps action-list">
         <li><strong>Get URLs from Input</strong> — input: <em>Shortcut Input</em>. Then <strong>Get Item from List</strong> — <em>First Item</em>. This is the shared URL. If the list is empty, <strong>Show Alert</strong> “No link was shared with ShareSave”, optionally <strong>Show Notification</strong> with the same text, and <strong>Stop This Shortcut</strong>.</li>
         <li><strong>Get Contents of URL</strong> — URL: <code id="api-endpoint">/api/shortcut/download</code>; Method: <code>POST</code>; Header: <code>Content-Type: application/json</code>; Request Body: <code>JSON</code> with text fields: <code>url</code> = the shared URL, <code>async</code> = <code>true</code>. Optional fields: <code>resolution</code> = <code>best</code> (or <code>1080</code>/<code>720</code>/<code>480</code>/<code>compact</code>/<code>audio</code>), <code>format</code> = <code>auto</code> (or <code>mp4</code>/<code>webm</code>/<code>m4a</code>/<code>mp3</code>/<code>ogg</code>), or an explicit listed <code>format_id</code>. Those preferences only choose among formats the source actually lists. Advanced clients may add an <code>idempotency_key</code> (1–64 letters, digits, <code>.</code>, <code>_</code>, <code>:</code>, <code>-</code>) so retries reuse the same active job.</li>
@@ -203,7 +205,7 @@
       </details>
       <details>
         <summary>Publishing a replacement iCloud link</summary>
-        <p>Only the operator can publish a Shortcut and set the server link. After building or updating the Shortcut in Shortcuts, use <strong>Share → Copy iCloud Link</strong> (or publish via the Shortcut's share menu), verify it opens on a phone, then set <code>SHARESAVE_IOS_SHORTCUT_URL</code> to that <code>https://www.icloud.com/shortcuts/…</code> URL and redeploy/restart ShareSave. The page reads the link from the server at runtime; never paste an unverified or invented link into this page. Until the configured Shortcut is replaced with the upgraded recipe, it may still work with the synchronous flow but will not include the polling loop, failure notifications or post-save notification described above.</p>
+        <p>Only the operator can publish a Shortcut and set the server link. It requires the operator’s Apple ID and the Shortcuts app; this project has no CLI or API to publish a Shortcut or overwrite an existing iCloud link. After building or updating the Shortcut in Shortcuts, use <strong>Share → Copy iCloud Link</strong> (or publish via the Shortcut’s share menu), verify it opens on a phone, then set <code>SHARESAVE_IOS_SHORTCUT_URL</code> to that new <code>https://www.icloud.com/shortcuts/…</code> URL and redeploy/restart ShareSave. The page reads the link from the server at runtime; never paste an unverified or invented link into this page. The currently published link is the web-share flow that opens <code>/share?url=…</code> in the browser and does not implement the API polling/Save recipe described above.</p>
       </details>
       <p class="micro">Response fields: <code>filename</code>, <code>mime_type</code>, <code>size</code>, <code>download_url</code>, <code>expires_at</code>, <code>expires_in</code>, <code>save_to</code>, <code>progress</code>, <code>verification</code> (<code>file_staged_unverified_save</code>). Download links are random, single-use, bound to the requesting client, and expire after <code>SHARESAVE_SHORTCUT_TTL</code> seconds (default 600). <code>save_to</code> is <code>photos</code> only for validated <code>video/*</code> and <code>image/*</code>; everything else is <code>files</code>.</p>
     </article>
@@ -218,6 +220,10 @@
       <details>
         <summary>The Install Shortcut button is disabled or says “not configured”</summary>
         <p>The server operator has not set <code>SHARESAVE_IOS_SHORTCUT_URL</code> to a valid <code>https://www.icloud.com/shortcuts/...</code> link. This page will not fake an install link. Ask the operator to configure it, or build the Shortcut yourself using the exact action sequence above.</p>
+      </details>
+      <details>
+        <summary>The installed Shortcut opened ShareSave in Safari instead of saving to Photos or Files</summary>
+        <p>That is the currently published operator-configured Shortcut: it is a five-action web-share Shortcut that URL-encodes the first shared item and opens <code>/share?url=…</code> in the browser. When Auto Download is on, the web app resolves the link and hands the file to your browser; it does not use the API recipe or save directly to Photos or Files, and ShareSave cannot confirm the final browser save. Use the web app’s Download page, or build the API Shortcut from the recipe above and have the operator publish a replacement iCloud link.</p>
       </details>
       <details>
         <summary>iOS warns that the Shortcut is untrusted</summary>

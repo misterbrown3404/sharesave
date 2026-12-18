@@ -922,9 +922,16 @@ class IosPageTests(unittest.TestCase):
         self.assertIn('progress', html)
         self.assertIn('Dynamic Island', html)
         self.assertIn('does not support Dynamic Island', html)
+        self.assertIn('five-action web-share Shortcut', html)
+        self.assertIn('/share?url=', html)
+        self.assertIn('does not call the API recipe', html)
+        self.assertIn('no CLI or API to publish a Shortcut', html)
         self.assertIn('Save to Photo Album', html)
         self.assertIn('Save File', html)
         self.assertIn('showSaveFilePicker', client.get('/app.js').text)
+        self.assertIn('web-share flow', client.get('/app.js').text)
+        self.assertIn('sharesave-shell-v8', client.get('/sw.js').text)
+        self.assertNotIn('sharesave-shell-v7', client.get('/sw.js').text)
         shell = client.get('/sw.js').text
         for module in ('/download-core.js', '/settings.js'):
             self.assertIn(module, shell)
@@ -941,6 +948,7 @@ class IosPageTests(unittest.TestCase):
         self.assertEqual(js.status_code, 200)
         self.assertIn('/api/ios/config', js.text)
         self.assertIn('/api/shortcut/download', js.text)
+        self.assertIn('web-share flow', js.text)
         self.assertIn('navigator.userAgent', js.text)
         self.assertIn('iphone', js.text)
 
