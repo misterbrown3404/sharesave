@@ -1,4 +1,4 @@
-import unittest, time, tempfile, sqlite3, asyncio, json, io, struct, zipfile
+import unittest, time, tempfile, sqlite3, asyncio, json, io, struct, zipfile, gzip, random
 from unittest.mock import patch,MagicMock
 from urllib.parse import quote
 from fastapi.testclient import TestClient
@@ -348,6 +348,54 @@ class Tests(unittest.TestCase):
         with patch('server.source',return_value=(con,r,meta)):
             with self.assertRaises(Exception):
                 TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.zip'})
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_valid_gzip_transfer_including_split_prefix(self):
+        small=gzip.compress(b'hello world\n')
+        con=MagicMock();r=MagicMock();r.read1.return_value=small
+        meta={'name':'a.gz','size':len(small),'host':'example.com','mime':'application/gzip'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.gz'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,small)
+        self.assertEqual(res.headers['x-sharesave-mime'],'application/gzip')
+        rng=random.Random(7)
+        payload=bytes(rng.getrandbits(8) for _ in range(2048))
+        body=gzip.compress(payload)
+        self.assertGreater(len(body),512)
+        prefix,chunk=body[:512],body[512:]
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'b.gz','size':len(body),'host':'example.com','mime':'application/gzip'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/b.gz'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,body)
+        self.assertEqual(res.headers['content-length'],str(len(body)))
+        con.close.assert_called()
+    def test_invalid_gzip_prefix_rejected_before_headers(self):
+        body=gzip.compress(b'hello world')[:-1]
+        con=MagicMock();r=MagicMock();r.read1.return_value=body
+        meta={'name':'a.gz','size':len(body),'host':'example.com','mime':'application/gzip'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.gz'})
+        self.assertEqual(res.status_code,422)
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_streamed_gzip_failure_aborts_and_releases(self):
+        rng=random.Random(11)
+        payload=bytes(rng.getrandbits(8) for _ in range(2048))
+        body=bytearray(gzip.compress(payload))
+        self.assertGreater(len(body),512)
+        body[-5]^=1
+        body=bytes(body)
+        prefix,chunk=body[:512],body[512:]
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'b.gz','size':len(body),'host':'example.com','mime':'application/gzip'}
+        with patch('server.source',return_value=(con,r,meta)):
+            with self.assertRaises(Exception):
+                TestClient(server.app).post('/api/file',json={'url':'https://example.com/b.gz'})
         con.close.assert_called()
         with server.quotas.transaction() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)

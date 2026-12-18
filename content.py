@@ -1,7 +1,7 @@
 """Small, explicit file-signature gate for the direct-file relay.
 
-Checks container headers, JSON syntax, CSV structure and ZIP/OOXML containers;
-not safety, semantics or malware status.
+Checks container headers, JSON syntax, CSV structure and ZIP/OOXML/GZIP
+containers; not safety, semantics or malware status.
 """
 import codecs, re, struct, zlib
 
@@ -43,6 +43,12 @@ ZIP_MAX_TOTAL_UNCOMPRESSED = 64 * 1024 * 1024
 ZIP_MAX_RATIO = 100
 ZIP_MAX_RATIO_FLOOR = 1024 * 1024
 ZIP_ALLOWED_FLAGS = 0x0006 | 0x0800
+GZIP_MAX_MEMBERS = 1024
+GZIP_MAX_FIELD = 4096
+GZIP_MAX_UNCOMPRESSED = 64 * 1024 * 1024
+GZIP_MAX_RATIO = 100
+GZIP_MAX_RATIO_FLOOR = 1024 * 1024
+GZIP_OUTPUT_CHUNK = 65536
 
 
 def has_active_markup(data):
@@ -613,6 +619,204 @@ class ZIPStreamVerifier:
             raise ValueError('ZIP response entry size or checksum does not match its data.')
 
 
+class GZIPStreamVerifier:
+    """Incremental RFC 1952 GZIP member, header, checksum and expansion check.
+
+    Allows concatenated members (bounded count), validates optional header
+    fields and header CRC, checks deflate CRC32/ISIZE across the whole stream,
+    rejects reserved flags, unsupported methods, trailing bytes and excessive
+    expansion, and keeps decompressed output bounded.
+    """
+    def __init__(self, total_size):
+        self.total_size = total_size
+        self.buf = bytearray()
+        self.consumed = 0
+        self.state = 'header'
+        self.done = False
+        self.flags = 0
+        self.header_crc = 0
+        self.stages = []
+        self.extra_left = 0
+        self.field_left = 0
+        self.inflater = None
+        self.members = 0
+        self.member_out = 0
+        self.member_crc = 0
+        self.total_out = 0
+
+    def feed(self, data, final=False):
+        if data:
+            if self.done:
+                raise ValueError('GZIP response has trailing data.')
+            if self.consumed + len(self.buf) + len(data) > self.total_size:
+                raise ValueError('GZIP response has trailing data or an unexpected length.')
+            self.buf.extend(data)
+        self._drain()
+        if final and not self.done:
+            raise ValueError('GZIP response is incomplete.')
+
+    def _take(self, count):
+        data = bytes(self.buf[:count])
+        del self.buf[:count]
+        self.consumed += count
+        return data
+
+    def _drain(self):
+        while True:
+            if self.state == 'done':
+                if self.buf or self.consumed != self.total_size:
+                    raise ValueError('GZIP response has trailing data or an unexpected length.')
+                return
+            if self.state == 'deflate':
+                if not self._deflate():
+                    return
+                continue
+            if self.state == 'next':
+                if not self.buf:
+                    if self.consumed == self.total_size:
+                        self.state = 'done'
+                        self.done = True
+                    return
+                if self.members >= GZIP_MAX_MEMBERS:
+                    raise ValueError('GZIP response contains too many members.')
+                self.state = 'header'
+                continue
+            if self.state == 'trailer':
+                if len(self.buf) < 8:
+                    return
+                raw = self._take(8)
+                crc, size = struct.unpack('<II', raw)
+                if (self.member_crc & 0xffffffff) != crc or (self.member_out & 0xffffffff) != size:
+                    raise ValueError('GZIP response size or checksum does not match its data.')
+                self.members += 1
+                self.state = 'next'
+                continue
+            if self.state == 'header':
+                if len(self.buf) < 10:
+                    return
+                raw = self._take(10)
+                if raw[:2] != b'\x1f\x8b':
+                    raise ValueError('GZIP response has an invalid member header or trailing data.')
+                if raw[2] != 8:
+                    raise ValueError('GZIP response uses an unsupported compression method.')
+                self.flags = raw[3]
+                if self.flags & 0xe0:
+                    raise ValueError('GZIP response uses reserved header flags.')
+                self.header_crc = zlib.crc32(raw, 0)
+                self.stages = []
+                if self.flags & 0x04:
+                    self.stages.append('extra')
+                if self.flags & 0x08:
+                    self.stages.append('fname')
+                if self.flags & 0x10:
+                    self.stages.append('fcomment')
+                if self.flags & 0x02:
+                    self.stages.append('hcrc')
+                self._advance_header()
+                continue
+            if self.state == 'extra_len':
+                if len(self.buf) < 2:
+                    return
+                raw = self._take(2)
+                if self.flags & 0x02:
+                    self.header_crc = zlib.crc32(raw, self.header_crc)
+                self.extra_left = struct.unpack('<H', raw)[0]
+                if self.extra_left:
+                    self.state = 'extra'
+                else:
+                    self._advance_header()
+                continue
+            if self.state == 'extra':
+                if not self.buf:
+                    return
+                raw = self._take(min(len(self.buf), self.extra_left, 65536))
+                if self.flags & 0x02:
+                    self.header_crc = zlib.crc32(raw, self.header_crc)
+                self.extra_left -= len(raw)
+                if self.extra_left == 0:
+                    self._advance_header()
+                continue
+            if self.state in ('fname', 'fcomment'):
+                if not self.buf:
+                    return
+                end = self.buf.find(0)
+                if end < 0:
+                    take = min(len(self.buf), self.field_left)
+                    if take == 0 or self.field_left == 0:
+                        raise ValueError('GZIP response header field is too long.')
+                    raw = self._take(take)
+                    self.field_left -= take
+                    if self.flags & 0x02:
+                        self.header_crc = zlib.crc32(raw, self.header_crc)
+                    if self.field_left == 0:
+                        raise ValueError('GZIP response header field is too long.')
+                else:
+                    count = end + 1
+                    if count > self.field_left:
+                        raise ValueError('GZIP response header field is too long.')
+                    raw = self._take(count)
+                    self.field_left -= count
+                    if self.flags & 0x02:
+                        self.header_crc = zlib.crc32(raw, self.header_crc)
+                    self._advance_header()
+                continue
+            if self.state == 'hcrc':
+                if len(self.buf) < 2:
+                    return
+                raw = self._take(2)
+                if (self.header_crc & 0xffff) != struct.unpack('<H', raw)[0]:
+                    raise ValueError('GZIP response header checksum does not match.')
+                self._advance_header()
+                continue
+            raise ValueError('GZIP response has an invalid state.')
+
+    def _advance_header(self):
+        if self.stages:
+            stage = self.stages.pop(0)
+            if stage == 'extra':
+                self.state = 'extra_len'
+            elif stage == 'fname':
+                self.state = 'fname'
+                self.field_left = GZIP_MAX_FIELD
+            elif stage == 'fcomment':
+                self.state = 'fcomment'
+                self.field_left = GZIP_MAX_FIELD
+            else:
+                self.state = 'hcrc'
+        else:
+            self.state = 'deflate'
+            self.inflater = zlib.decompressobj(-15)
+            self.member_out = 0
+            self.member_crc = 0
+
+    def _deflate(self):
+        if not self.buf:
+            return False
+        chunk = self._take(min(len(self.buf), 65536))
+        try:
+            out = self.inflater.decompress(chunk, GZIP_OUTPUT_CHUNK)
+        except zlib.error:
+            raise ValueError('GZIP response has corrupt compressed data.')
+        unused = self.inflater.unused_data
+        tail = self.inflater.unconsumed_tail
+        leftover = tail if len(tail) >= len(unused) else unused
+        if leftover:
+            self.buf[0:0] = leftover
+            self.consumed -= len(leftover)
+        if out:
+            self.member_out += len(out)
+            self.total_out += len(out)
+            if self.total_out > GZIP_MAX_UNCOMPRESSED:
+                raise ValueError('GZIP response expands beyond the allowed size.')
+            self.member_crc = zlib.crc32(out, self.member_crc)
+            if (self.total_out > GZIP_MAX_RATIO_FLOOR and
+                    self.total_out > max(1, self.total_size) * GZIP_MAX_RATIO):
+                raise ValueError('GZIP response compression ratio is too high.')
+        if self.inflater.eof:
+            self.state = 'trailer'
+        return True
+
+
 def signature(data):
     if data.startswith(b'\xff\xd8\xff'):return 'jpeg'
     if data.startswith(b'\x89PNG\r\n\x1a\n'):return 'png'
@@ -691,11 +895,15 @@ def text_stream_verifier(prefix, mime='text/plain'):
 
 
 def stream_verifier(prefix, mime, total_size):
-    """Continue whole-stream checks for text types and ZIP/OOXML containers."""
+    """Continue whole-stream checks for text, ZIP/OOXML and GZIP responses."""
     if mime in TEXT_MIMES:
         return text_stream_verifier(prefix, mime)
     if mime in ZIP_MIMES:
         check = ZIPStreamVerifier(mime, total_size)
+        check.feed(prefix)
+        return check.feed
+    if mime == 'application/gzip':
+        check = GZIPStreamVerifier(total_size)
         check.feed(prefix)
         return check.feed
     return None

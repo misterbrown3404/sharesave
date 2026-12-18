@@ -1,4 +1,5 @@
-import io, struct, unittest, zipfile
+import gzip, io, struct, unittest, zipfile, zlib
+from unittest.mock import patch
 
 from content import SUPPORTED_MIMES, signature, verify_prefix, text_stream_verifier, stream_verifier
 
@@ -16,6 +17,33 @@ def make_zip(entries, compression=zipfile.ZIP_DEFLATED, comment=b''):
 def verify_zip_stream(doc, mime='application/zip', chunk=7):
     verify_prefix(mime, doc[:512])
     check = stream_verifier(doc[:min(chunk, len(doc))], mime, len(doc))
+    for offset in range(min(chunk, len(doc)), len(doc), chunk):
+        check(doc[offset:offset + chunk])
+    check(b'', final=True)
+
+
+def make_gzip(payload, flags=0, extra=b'', name=b'', comment=b'', bad_hcrc=False):
+    deflater = zlib.compressobj(6, zlib.DEFLATED, -15)
+    body = deflater.compress(payload) + deflater.flush()
+    header = bytearray(b'\x1f\x8b\x08' + bytes([flags]) + b'\x00\x00\x00\x00\x00\xff')
+    if flags & 0x04:
+        header += struct.pack('<H', len(extra)) + extra
+    if flags & 0x08:
+        header += name + b'\x00'
+    if flags & 0x10:
+        header += comment + b'\x00'
+    if flags & 0x02:
+        checksum = zlib.crc32(bytes(header)) & 0xffff
+        if bad_hcrc:
+            checksum ^= 1
+        header += struct.pack('<H', checksum)
+    return bytes(header) + body + struct.pack(
+        '<II', zlib.crc32(payload) & 0xffffffff, len(payload) & 0xffffffff)
+
+
+def verify_gzip_stream(doc, chunk=7):
+    verify_prefix('application/gzip', doc[:512])
+    check = stream_verifier(doc[:min(chunk, len(doc))], 'application/gzip', len(doc))
     for offset in range(min(chunk, len(doc)), len(doc), chunk):
         check(doc[offset:offset + chunk])
     check(b'', final=True)
@@ -272,6 +300,82 @@ class ContentTests(unittest.TestCase):
             verify_zip_stream(make_zip([
                 ('[Content_Types].xml', b'<Types/>'), ('word/document.xml', b'<root/>'),
             ]), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', chunk=5)
+
+    def test_gzip_stream_verifier_accepts_valid_members_and_headers(self):
+        small = gzip.compress(b'hello world\n')
+        for split in range(len(small) + 1):
+            with self.subTest(split=split):
+                check = stream_verifier(small[:split], 'application/gzip', len(small))
+                check(small[split:], final=True)
+        check = stream_verifier(b'', 'application/gzip', len(small))
+        for byte in small:
+            check(bytes([byte]))
+        check(b'', final=True)
+        large = gzip.compress(b'a' * 100000)
+        for chunk in (1, 2, 7, 64, 500, len(large)):
+            with self.subTest(chunk=chunk):
+                verify_gzip_stream(large, chunk=chunk)
+        verify_gzip_stream(gzip.compress(b''), chunk=1)
+        verify_gzip_stream(
+            gzip.compress(b'one') + gzip.compress(b'') + gzip.compress(b'two' * 1000),
+            chunk=11,
+        )
+        for flags, extra, name, comment in [
+            (0x02, b'', b'', b''),
+            (0x04, b'', b'', b''),
+            (0x06, b'XYZ', b'', b''),
+            (0x0E, b'extra', b'file.txt', b''),
+            (0x1E, b'extra', b'file.txt', b'a comment'),
+            (0x1F, b'extra', b'', b'a comment'),
+        ]:
+            with self.subTest(flags=flags):
+                verify_gzip_stream(make_gzip(
+                    b'payload', flags=flags, extra=extra, name=name, comment=comment,
+                ), chunk=5)
+
+    def test_gzip_stream_verifier_rejects_malformed_and_excessive_members(self):
+        base = gzip.compress(b'hello world')
+        truncated_head = base[:9]
+        truncated_tail = base[:-1]
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            verify_gzip_stream(truncated_head, chunk=2)
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            verify_gzip_stream(truncated_tail, chunk=2)
+        with self.assertRaises(ValueError):
+            verify_gzip_stream(base + b'x', chunk=2)
+        bad = bytearray(base)
+        bad[-5] ^= 1
+        with self.assertRaisesRegex(ValueError, 'size or checksum'):
+            verify_gzip_stream(bytes(bad), chunk=3)
+        bad = bytearray(base)
+        bad[-1] ^= 1
+        with self.assertRaisesRegex(ValueError, 'size or checksum'):
+            verify_gzip_stream(bytes(bad), chunk=3)
+        bad = bytearray(base)
+        bad[2] = 9
+        with self.assertRaisesRegex(ValueError, 'unsupported compression method'):
+            verify_gzip_stream(bytes(bad), chunk=3)
+        bad = bytearray(base)
+        bad[3] |= 0x20
+        with self.assertRaisesRegex(ValueError, 'reserved header flags'):
+            verify_gzip_stream(bytes(bad), chunk=3)
+        with self.assertRaisesRegex(ValueError, 'invalid member header'):
+            verify_gzip_stream(gzip.compress(b'one') + b'not gzip data', chunk=4)
+        with self.assertRaisesRegex(ValueError, 'header checksum'):
+            verify_gzip_stream(make_gzip(b'x', flags=0x02, bad_hcrc=True), chunk=3)
+        for flags in (0x08, 0x10):
+            with self.subTest(flags=flags):
+                with self.assertRaisesRegex(ValueError, 'header field is too long'):
+                    verify_gzip_stream(make_gzip(b'x', flags=flags, name=b'a' * 4096,
+                                                 comment=b'a' * 4096), chunk=7)
+        too_many = b''.join(gzip.compress(b'x') for _ in range(1025))
+        with self.assertRaisesRegex(ValueError, 'too many members'):
+            verify_gzip_stream(too_many, chunk=1024)
+        with self.assertRaisesRegex(ValueError, 'compression ratio is too high'):
+            verify_gzip_stream(gzip.compress(b'\x00' * (2 * 1024 * 1024)), chunk=4096)
+        with patch('content.GZIP_MAX_UNCOMPRESSED', 100000):
+            with self.assertRaisesRegex(ValueError, 'expands beyond the allowed size'):
+                verify_gzip_stream(gzip.compress(b'b' * 200000), chunk=4096)
 
 
 if __name__ == '__main__':
