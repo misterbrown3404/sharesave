@@ -206,7 +206,7 @@ publish or overwrite of the existing iCloud link ID). `/ios`, `/ios.js`, Setup
 copy and docs were corrected to state this; service worker cache bumped to
 `sharesave-shell-v8`. No physical-iPhone test was performed.
 
-### Merged FFmpeg video+audio live check (18 December 2026, local real server)
+### Merged FFmpeg video+audio live check (18 December 2026)
 
 With a temporary static FFmpeg 7.1 binary (`SHARESAVE_FFMPEG`), the local real
 FastAPI server resolved the live HLS source
@@ -220,8 +220,12 @@ four audio-only choices. `POST /api/file` for
 sharesave-generic.mp4`, `X-ShareSave-Mime: video/mp4`, `ftypisom` header, and
 FFmpeg reported 60 s H.264 192×144 video plus AAC stereo audio. Temporary
 staging was cleaned up. `POST /api/file` for the 480p merged choice returned
-HTTP 504 timeout at the 45-second deadline. No Railway live merged probe or
-browser media auto-download was run.
+HTTP 504 timeout at the 45-second deadline. On the Railway deployment, `/api/resolve`
+returned the same five merged and four audio-only choices, and `/api/file` for
+`482+default-audio-group-stream_4` returned HTTP 200 with the same 1,715,782
+bytes, matching `Content-Length`/`X-ShareSave-Name`/`X-ShareSave-Mime` and
+`ftypisom` header in 13.16 s (headers at 11.75 s). These were API/real-server
+checks; no browser media auto-download was run.
 
 ## Reproduce
 
