@@ -4,6 +4,8 @@
 !quotas.py
 !content.py
 !identity.py
+!resolver.py
+!ytdlp.py
 !requirements.txt
 !web/
 !web/**

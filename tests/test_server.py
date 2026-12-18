@@ -1,4 +1,4 @@
-import unittest, time, tempfile, sqlite3, asyncio, json, io, struct, zipfile, gzip, random, tarfile, zlib
+import unittest, time, tempfile, sqlite3, asyncio, json, io, struct, zipfile, gzip, random, tarfile, zlib, os, shutil
 from unittest.mock import patch,MagicMock
 from urllib.parse import quote
 from fastapi.testclient import TestClient
@@ -816,10 +816,267 @@ class Tests(unittest.TestCase):
         time.sleep(.07)  # Let the bounded resolver worker release its slot.
     def test_source_deadline_and_redirect(self):
         con=MagicMock();response=con.getresponse.return_value;response.status=302
+        response.getheader.side_effect=lambda key,default=None:default
         with patch('server.destination',return_value=('example.com','93.184.216.34','/a')),patch('server.PinnedHTTPS',return_value=con):
             with self.assertRaises(HTTPException) as ctx:server.source('https://example.com/a','HEAD')
             self.assertEqual(ctx.exception.status_code,422)
             response.status=200
             with self.assertRaises(HTTPException) as ctx:server.source('https://example.com/a','HEAD',time.monotonic()-1)
             self.assertEqual(ctx.exception.status_code,504)
+
+    def redirect_connection(self, location, status=302):
+        con=MagicMock();response=con.getresponse.return_value;response.status=status
+        response.getheader.side_effect=lambda key,default=None:{'Location':location}.get(key,default)
+        return con
+
+    def ok_connection(self, mime='text/plain', length='3', name='final.txt'):
+        con=MagicMock();response=con.getresponse.return_value;response.status=200
+        values={'Content-Type':mime,'Content-Length':length}
+        response.getheader.side_effect=lambda key,default=None:values.get(key,default)
+        response.msg.get_all.side_effect=lambda key:[values[key]] if key in values else None
+        return con
+
+    def test_source_follows_validated_redirect(self):
+        first=self.redirect_connection('https://example.com'+'/final.txt')
+        second=self.ok_connection()
+        with patch('server.socket.getaddrinfo',return_value=[(2,1,6,'',('93.184.216.34',443))]), \
+                patch('server.PinnedHTTPS',side_effect=[first,second]) as pinned:
+            conn,response,meta=server.source('https://example.com/start','HEAD')
+        self.assertEqual(meta,{'name':'final.txt','host':'example.com','size':3,'mime':'text/plain'})
+        self.assertEqual(conn,second)
+        first.close.assert_called_once()
+        self.assertEqual(pinned.call_count,2)
+        first.request.assert_called_once()
+        self.assertEqual(first.request.call_args.args[1],'/start')
+        second.request.assert_called_once()
+        self.assertEqual(second.request.call_args.args[1],'/final.txt')
+
+    def test_source_rejects_bad_redirects(self):
+        cases=[
+            ('missing',None,None,422,'invalid or missing'),
+            ('empty','',None,422,'invalid or missing'),
+            ('loop','https://example.com/a',None,422,'loop'),
+            ('insecure','http://example.com/b',None,400,'public HTTPS'),
+        ]
+        for label,location,status,expected_status,fragment in cases:
+            with self.subTest(label=label):
+                con=self.redirect_connection(location) if label!='missing' else MagicMock()
+                if label=='missing':
+                    response=con.getresponse.return_value;response.status=302
+                    response.getheader.side_effect=lambda key,default=None:default
+                with patch('server.socket.getaddrinfo',return_value=[(2,1,6,'',('93.184.216.34',443))]), \
+                        patch('server.PinnedHTTPS',return_value=con):
+                    with self.assertRaises(HTTPException) as ctx:
+                        server.source('https://example.com/a','HEAD')
+                self.assertEqual(ctx.exception.status_code,expected_status)
+                self.assertIn(fragment,ctx.exception.detail)
+                con.close.assert_called()
+
+    def test_source_redirect_limit(self):
+        connections=[self.redirect_connection('https://example.com/r%d'%(index+2)) for index in range(6)]
+        with patch('server.socket.getaddrinfo',return_value=[(2,1,6,'',('93.184.216.34',443))]), \
+                patch('server.PinnedHTTPS',side_effect=connections) as pinned:
+            with self.assertRaises(HTTPException) as ctx:
+                server.source('https://example.com/r1','HEAD')
+        self.assertEqual(ctx.exception.status_code,422)
+        self.assertIn('too many',ctx.exception.detail)
+        self.assertEqual(pinned.call_count,6)
+        for con in connections[:5]:
+            con.close.assert_called_once()
+        connections[5].close.assert_called()
+
+    def test_resolve_direct_file(self):
+        con=MagicMock();meta={'name':'a.txt','host':'example.com','size':3,'mime':'text/plain'}
+        with patch('server.destination',return_value=('example.com','93.184.216.34','/a.txt')), \
+                patch('server.source',return_value=(con,MagicMock(),meta)):
+            res=TestClient(server.app).post('/api/resolve',json={'url':'https://example.com/a.txt'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.json(),{'kind':'file',**meta})
+        con.close.assert_called_once()
+
+    def media_info(self, fmt_id='hd', ext='mp4', mime='video/mp4', name='sharesave-facebook.mp4'):
+        return {
+            'kind':'media','platform':'facebook','platform_label':'Facebook','source':'yt-dlp',
+            'title':'Clip','uploader':'Uploader','duration':12,
+            'formats':[{'id':fmt_id,'name':name,'label':'Video (hd) · MP4 · size unknown',
+                        'ext':ext,'mime':mime,'width':None,'height':None,'filesize':None,
+                        'has_video':True,'has_audio':True,'requires_merge':False,'kind':'video'}],
+            'selected':fmt_id,'ffmpeg':False,'limit_bytes':server.LIMIT,
+        }
+
+    def test_resolve_media_page(self):
+        info=self.media_info()
+        with patch('server.destination',return_value=('www.facebook.com','93.184.216.34','/')), \
+                patch('server.ytdlp.find_ytdlp',return_value='/venv/bin/yt-dlp'), \
+                patch('server.ytdlp.metadata',return_value=info) as metadata, \
+                patch('server.source') as source:
+            res=TestClient(server.app).post('/api/resolve',json={'url':'https://www.facebook.com/share/v/abc/'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.json(),info)
+        source.assert_not_called()
+        metadata.assert_called_once()
+        self.assertEqual(metadata.call_args.args[0],'https://www.facebook.com/share/v/abc/')
+        self.assertEqual(metadata.call_args.kwargs['ytdlp_bin'],'/venv/bin/yt-dlp')
+
+    def test_resolve_media_errors(self):
+        with patch('server.destination',return_value=('www.facebook.com','93.184.216.34','/')), \
+                patch('server.ytdlp.find_ytdlp',return_value=None):
+            res=TestClient(server.app).post('/api/resolve',json={'url':'https://www.facebook.com/share/v/abc/'})
+        self.assertEqual(res.status_code,422)
+        self.assertEqual(res.json()['detail']['code'],'extractor_unavailable')
+        import resolver
+        for error,status in [
+            (resolver.ExtractionError('auth_required','Login required.',422),422),
+            (resolver.ExtractionError('rate_limited','Rate limited.',503),503),
+            (resolver.ExtractionError('drm_protected','DRM.',422),422),
+        ]:
+            with self.subTest(code=error.code):
+                with patch('server.destination',return_value=('www.facebook.com','93.184.216.34','/')), \
+                        patch('server.ytdlp.find_ytdlp',return_value='/venv/bin/yt-dlp'), \
+                        patch('server.ytdlp.metadata',side_effect=error):
+                    res=TestClient(server.app).post('/api/resolve',json={'url':'https://www.facebook.com/share/v/abc/'})
+                self.assertEqual(res.status_code,status)
+                self.assertEqual(res.json()['detail'],{'code':error.code,'message':error.message})
+
+    def test_resolve_direct_fallback_uses_final_url(self):
+        error=HTTPException(422,'Source did not return a direct file.')
+        error.final_url='https://example.com/share/page'
+        info=self.media_info()
+        with patch('server.destination',return_value=('example.com','93.184.216.34','/')), \
+                patch('server.source',side_effect=error), \
+                patch('server.resolve_media_page',return_value=info) as media:
+            res=TestClient(server.app).post('/api/resolve',json={'url':'https://example.com/direct'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.json(),info)
+        self.assertEqual(media.call_args.args[0],'https://example.com/share/page')
+
+    def test_resolve_direct_fatal_errors_propagate(self):
+        for status in (413,503,504):
+            with self.subTest(status=status):
+                with patch('server.destination',return_value=('example.com','93.184.216.34','/')), \
+                        patch('server.source',side_effect=HTTPException(status,'fatal')), \
+                        patch('server.resolve_media_page') as media:
+                    res=TestClient(server.app).post('/api/resolve',json={'url':'https://example.com/direct'})
+                self.assertEqual(res.status_code,status)
+                media.assert_not_called()
+
+    def test_resolve_mastodon_status_returns_choices(self):
+        options={'source':'mastodon.social','options':[{'url':'https://files.example/a.png','type':'image','description':'Alt'}]}
+        with patch('server.destination',return_value=('mastodon.social','93.184.216.34','/')), \
+                patch('server.mastodon_attachments',return_value=options) as attachments, \
+                patch('server.resolve_media_page') as media:
+            res=TestClient(server.app).post('/api/resolve',json={'url':'https://mastodon.social/@alice/123'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.json(),{'kind':'choices',**options})
+        attachments.assert_called_once()
+        media.assert_not_called()
+
+    def fake_media_download(self, content=b'\x00\x00\x00\x18ftypmp42'+b'\x00'*8,
+                            mime='video/mp4', name='sharesave-facebook.mp4', ext='mp4', platform=None):
+        created=[]
+        def download(url,selector,deadline,resolve_public,platform=None):
+            base=tempfile.mkdtemp(prefix='sharesave-test-media-')
+            work=os.path.join(base,'work');os.mkdir(work)
+            path=os.path.join(work,'download.'+ext)
+            with open(path,'wb') as handle:handle.write(content)
+            created.append(base)
+            return {'path':path,'tempdir':base,'ext':ext,'size':len(content),'mime':mime,'name':name}
+        self.media_tempdirs=created
+        return download
+
+    def post_media_file(self,payload,metadata,download):
+        with patch('server.ytdlp.metadata',return_value=metadata), \
+                patch('server.ytdlp.download',side_effect=download) as mocked:
+            res=TestClient(server.app).post('/api/file',json=payload)
+        return res,mocked
+
+    def test_media_file_streams_validated_file(self):
+        info=self.media_info()
+        download=self.fake_media_download()
+        payload={'url':'https://www.facebook.com/share/v/abc/','format_id':'hd',
+                 'expected_name':'sharesave-facebook.mp4','expected_mime':'video/mp4','expected_size':20}
+        res,mocked=self.post_media_file(payload,info,download)
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,b'\x00\x00\x00\x18ftypmp42'+b'\x00'*8)
+        self.assertEqual(res.headers['content-length'],'20')
+        self.assertEqual(res.headers['content-type'],'application/octet-stream')
+        self.assertEqual(res.headers['x-sharesave-mime'],'video/mp4')
+        self.assertEqual(res.headers['x-sharesave-name'],'sharesave-facebook.mp4')
+        self.assertIn("filename*=UTF-8''sharesave-facebook.mp4",res.headers['content-disposition'])
+        self.assertEqual(res.headers['cache-control'],'no-store')
+        self.assertEqual(res.headers['x-content-type-options'],'nosniff')
+        mocked.assert_called_once()
+        self.assertEqual(mocked.call_args.args[:2],(payload['url'],'hd'))
+        self.assertEqual(mocked.call_args.kwargs['platform'],'facebook')
+        for path in self.media_tempdirs:self.assertFalse(os.path.exists(path))
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+
+    def test_media_file_rejects_unlisted_format(self):
+        info=self.media_info()
+        download=self.fake_media_download()
+        with patch('server.ytdlp.download') as mocked:
+            with patch('server.ytdlp.metadata',return_value=info):
+                res=TestClient(server.app).post('/api/file',json={'url':'https://www.facebook.com/share/v/abc/','format_id':'best'})
+        self.assertEqual(res.status_code,422)
+        self.assertEqual(res.json()['detail']['code'],'invalid_format')
+        mocked.assert_not_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+
+    def test_media_file_stale_metadata_cleans_tempdir(self):
+        info=self.media_info()
+        download=self.fake_media_download()
+        payload={'url':'https://www.facebook.com/share/v/abc/','format_id':'hd','expected_name':'other.mp4'}
+        res,mocked=self.post_media_file(payload,info,download)
+        self.assertEqual(res.status_code,409)
+        self.assertIn('changed since inspection',res.json()['detail'])
+        mocked.assert_called_once()
+        for path in self.media_tempdirs:self.assertFalse(os.path.exists(path))
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+
+    def test_media_file_invalid_content_cleans_tempdir(self):
+        info=self.media_info()
+        download=self.fake_media_download(content=b'<html>not media</html>')
+        payload={'url':'https://www.facebook.com/share/v/abc/','format_id':'hd'}
+        res,mocked=self.post_media_file(payload,info,download)
+        self.assertEqual(res.status_code,422)
+        self.assertEqual(res.json()['detail']['code'],'invalid_media')
+        for path in self.media_tempdirs:self.assertFalse(os.path.exists(path))
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+
+    def test_media_file_unsupported_mime_and_quota_cleanup(self):
+        info=self.media_info()
+        download=self.fake_media_download(mime='text/html',name='sharesave-facebook.mp4')
+        payload={'url':'https://www.facebook.com/share/v/abc/','format_id':'hd'}
+        res,mocked=self.post_media_file(payload,info,download)
+        self.assertEqual(res.status_code,422)
+        self.assertEqual(res.json()['detail']['code'],'unsupported_container')
+        for path in self.media_tempdirs:self.assertFalse(os.path.exists(path))
+        download=self.fake_media_download()
+        with patch('quotas.CLIENT_BYTES',5):
+            res,mocked=self.post_media_file(payload,info,download)
+        self.assertEqual(res.status_code,429)
+        for path in self.media_tempdirs:self.assertFalse(os.path.exists(path))
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+
+    def test_media_file_download_error_mapping(self):
+        import resolver
+        info=self.media_info()
+        for error,status in [
+            (resolver.ExtractionError('file_too_large','Too large.',422),422),
+            (resolver.ExtractionError('rate_limited','Rate limited.',503),503),
+        ]:
+            with self.subTest(code=error.code):
+                with patch('server.ytdlp.metadata',return_value=info), \
+                        patch('server.ytdlp.download',side_effect=error):
+                    res=TestClient(server.app).post('/api/file',json={'url':'https://www.facebook.com/share/v/abc/','format_id':'hd'})
+                self.assertEqual(res.status_code,status)
+                self.assertEqual(res.json()['detail'],{'code':error.code,'message':error.message})
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+
 if __name__=='__main__':unittest.main()

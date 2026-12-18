@@ -62,6 +62,11 @@ if ! dc exec -T sharesave nft list chain inet sharesave output; then
   exit 1
 fi
 dc exec -T -u 10001:10001 sharesave python /app/deploy/check_egress.py
+if ! dc exec -T -u 10001:10001 sharesave sh -c 'yt-dlp --version >/dev/null && ffmpeg -version >/dev/null 2>&1'; then
+  echo "Media extraction tools (yt-dlp/FFmpeg) are not available in the app image." >&2
+  exit 1
+fi
+echo 'yt-dlp and FFmpeg are available in the unprivileged app image.'
 
 # The TLS proxy runs unprivileged under its own egress firewall.
 if ! dc exec -T proxy nft list chain inet sharesave_proxy output | grep -q 'policy drop'; then
@@ -150,6 +155,13 @@ fi
 echo 'Proxy rejected a 128 KiB request body (HTTP 413).'
 
 SOURCE='https://raw.githubusercontent.com/python/cpython/main/LICENSE'
+RESOLVED=$(curl -fsS --cacert "$CA" --resolve "$RESOLVE" -H 'Content-Type: application/json' --data "{\"url\":\"$SOURCE\"}" "$BASE/api/resolve")
+python3 - "$RESOLVED" <<'PY'
+import json, sys
+result = json.loads(sys.argv[1])
+assert result['kind'] == 'file' and result['name'] == 'LICENSE' and result['mime'] == 'text/plain'
+print('Direct-file resolution through /api/resolve passed.')
+PY
 INSPECT=$(curl -fsS --cacert "$CA" --resolve "$RESOLVE" -H 'Content-Type: application/json' --data "{\"url\":\"$SOURCE\"}" "$BASE/api/inspect")
 FILE_PAYLOAD=$(python3 - "$INSPECT" "$SOURCE" <<'PY'
 import json, sys

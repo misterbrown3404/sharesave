@@ -1,9 +1,9 @@
 """Bounded direct-file relay for public HTTPS files. Deploy only with egress isolation."""
-import http.client, ipaddress, socket, ssl, re, threading, time, json, os, sqlite3
+import http.client, ipaddress, socket, ssl, re, threading, time, json, os, sqlite3, shutil, tempfile
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlsplit, unquote, quote
+from urllib.parse import urlsplit, urljoin, unquote, quote
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -11,6 +11,7 @@ from starlette.staticfiles import StaticFiles
 from quotas import SharedQuota, QuotaExceeded
 from content import SUPPORTED_MIMES, DANGEROUS_EXTENSIONS, TEXT_MIMES, verify_prefix, stream_verifier
 from identity import trusted_networks, client_key
+import resolver, ytdlp
 
 ROOT=Path(__file__).parent/'web'
 LIMIT=32*1024*1024
@@ -21,7 +22,7 @@ quotas=SharedQuota(os.environ.get('SHARESAVE_QUOTA_DB','/tmp/sharesave-quota.sql
 TRUSTED_PROXIES=trusted_networks(os.environ.get('SHARESAVE_TRUSTED_PROXY_IPS',''))
 dns_slots=threading.BoundedSemaphore(DNS_WORKERS)
 dns_pool=ThreadPoolExecutor(max_workers=DNS_WORKERS,thread_name_prefix='sharesave-dns')
-app=FastAPI(title='ShareSave direct-file MVP',docs_url=None,redoc_url=None)
+app=FastAPI(title='ShareSave media resolver',docs_url=None,redoc_url=None)
 class Input(BaseModel):
     url: str=Field(min_length=8,max_length=4096)
 
@@ -29,6 +30,7 @@ class FileInput(Input):
     expected_name: Optional[str]=Field(default=None,max_length=200)
     expected_mime: Optional[str]=Field(default=None,max_length=100)
     expected_size: Optional[int]=Field(default=None,ge=0,le=LIMIT)
+    format_id: Optional[str]=Field(default=None,max_length=160)
 
 def mastodon_id(raw):
     u=urlsplit(raw)
@@ -79,51 +81,80 @@ class PinnedHTTPS(http.client.HTTPSConnection):
     def refresh_timeout(self):
         if self.sock:self.sock.settimeout(remaining(self.deadline))
 
+def _validated_public_host(host,deadline):
+    host=host.encode('idna').decode('ascii').rstrip('.')
+    if not re.fullmatch(r'[A-Za-z0-9.-]+',host) or '.' not in host or len(host)>253 or any(not label or len(label)>63 for label in host.split('.')):
+        raise ValueError()
+    ips={r[4][0] for r in resolve_host(host,deadline)}
+    if not ips or any(not ipaddress.ip_address(i).is_global or ipaddress.ip_address(i).is_multicast for i in ips):
+        raise ValueError()
+    return host,sorted(ips)[0]
+
+def resolve_public_proxy(host,deadline):
+    return _validated_public_host(host,deadline)[1]
+
 def destination(raw,deadline=None):
     if deadline is None:deadline=time.monotonic()+DEADLINE
     try:
         u=urlsplit(raw)
         if u.scheme!='https' or not u.hostname or u.username or u.password or u.port not in (None,443) or '\\' in raw or u.fragment or any(ord(c)<32 or ord(c)==127 for c in raw):raise ValueError()
-        host=u.hostname.encode('idna').decode('ascii').rstrip('.')
-        if not re.fullmatch(r'[A-Za-z0-9.-]+',host) or '.' not in host or len(host)>253 or any(not label or len(label)>63 for label in host.split('.')):raise ValueError()
-        ips={r[4][0] for r in resolve_host(host,deadline)}
-        if not ips or any(not ipaddress.ip_address(i).is_global or ipaddress.ip_address(i).is_multicast for i in ips):raise ValueError()
+        host,ip=_validated_public_host(u.hostname,deadline)
         path=quote(u.path or '/',safe="/%:@!$&'()*+,;=-._~")+('?' + quote(u.query,safe="/%?:@!$&'()*+,;=-._~") if u.query else '')
-        return host,sorted(ips)[0],path
+        return host,ip,path
     except TimeoutError:raise
     except (ValueError,OSError,UnicodeError):raise HTTPException(400,'Use a public HTTPS direct-file link without credentials or custom ports.')
 
-def source(raw,method,deadline=None):
+def _source_error(status,detail,final_url=None):
+    error=HTTPException(status,detail)
+    error.final_url=final_url
+    return error
+
+def source(raw,method,deadline=None,max_redirects=5):
     if deadline is None:deadline=time.monotonic()+DEADLINE
-    try:host,ip,path=destination(raw,deadline)
-    except TimeoutError:raise HTTPException(504,'Source request timed out.')
-    try:conn=PinnedHTTPS(host,ip,deadline)
-    except TimeoutError:raise HTTPException(504,'Source request timed out.')
-    try:
-        conn.request(method,path,headers={'User-Agent':'ShareSave/0.1','Accept-Encoding':'identity','Accept':'*/*','Connection':'close'})
-        conn.refresh_timeout()
-        r=conn.getresponse()
-        remaining(deadline)
-        if r.status!=200:raise HTTPException(422,'Source did not return a direct file. Redirects and protected pages are not supported yet.')
-        ct=(r.getheader('Content-Type') or '').split(';')[0].strip().lower()
-        if ct not in SUPPORTED_MIMES:raise HTTPException(422,'Unsupported file type or active web content.')
-        lengths=r.msg.get_all('Content-Length') if hasattr(r,'msg') else None
-        if lengths and len(lengths)!=1:raise HTTPException(422,'Ambiguous file size.')
-        rawlen=r.getheader('Content-Length'); size=int(rawlen) if rawlen is not None and re.fullmatch(r'[0-9]+',rawlen) else None
-        if size is None or size<0:raise HTTPException(422,'This build requires the source to provide a valid file size.')
-        if size>LIMIT:raise HTTPException(413,'File exceeds the 32 MiB limit of this starter.')
-        if r.getheader('Transfer-Encoding') or r.getheader('Content-Range'):raise HTTPException(422,'Chunked and partial upstream responses are not supported.')
-        if r.getheader('Content-Encoding','identity').lower()!='identity':raise HTTPException(422,'Compressed HTTP transfer is not supported.')
-        name=unquote(urlsplit(raw).path.rsplit('/',1)[-1]) or 'download'
-        name=re.sub(r'[^\w.() -]','_',name).strip('. ')[:120] or 'download'
-        if Path(name).suffix.lower() in DANGEROUS_EXTENSIONS:raise HTTPException(422,'Executable and active web file names are not supported.')
-        return conn,r,{'name':name,'host':host,'size':size,'mime':ct}
-    except HTTPException:conn.close();raise
-    except TimeoutError:conn.close();raise HTTPException(504,'Source request timed out.')
-    except (OSError,http.client.HTTPException,ValueError,TypeError):
-        conn.close()
-        if time.monotonic()>=deadline:raise HTTPException(504,'Source request timed out.')
-        raise HTTPException(502,'Unable to reach the source or read its file information.')
+    current=raw; seen={raw}; hops=0
+    while True:
+        try:host,ip,path=destination(current,deadline)
+        except TimeoutError:raise HTTPException(504,'Source request timed out.')
+        try:conn=PinnedHTTPS(host,ip,deadline)
+        except TimeoutError:raise HTTPException(504,'Source request timed out.')
+        try:
+            conn.request(method,path,headers={'User-Agent':'ShareSave/0.1','Accept-Encoding':'identity','Accept':'*/*','Connection':'close'})
+            conn.refresh_timeout()
+            r=conn.getresponse()
+            remaining(deadline)
+            if r.status in (301,302,303,307,308):
+                location=r.getheader('Location')
+                conn.close()
+                if not isinstance(location,str) or not location or len(location)>4096 or any(ord(c)<32 or ord(c)==127 for c in location):
+                    raise HTTPException(422,'Source redirect is invalid or missing.')
+                if hops>=max_redirects:
+                    raise HTTPException(422,'Source redirected too many times.')
+                try:nxt=urljoin(current,location.strip())
+                except ValueError:raise HTTPException(422,'Source redirect is invalid or missing.')
+                if nxt in seen:
+                    raise HTTPException(422,'Source redirect loop detected.')
+                seen.add(nxt);current=nxt;hops+=1
+                continue
+            if r.status!=200:raise _source_error(422,'Source did not return a direct file. Protected pages and unsupported responses are not downloadable.',current)
+            ct=(r.getheader('Content-Type') or '').split(';')[0].strip().lower()
+            if ct not in SUPPORTED_MIMES:raise _source_error(422,'Unsupported file type or active web content.',current)
+            lengths=r.msg.get_all('Content-Length') if hasattr(r,'msg') else None
+            if lengths and len(lengths)!=1:raise _source_error(422,'Ambiguous file size.',current)
+            rawlen=r.getheader('Content-Length'); size=int(rawlen) if rawlen is not None and re.fullmatch(r'[0-9]+',rawlen) else None
+            if size is None or size<0:raise _source_error(422,'This build requires the source to provide a valid file size.',current)
+            if size>LIMIT:raise _source_error(413,'File exceeds the 32 MiB limit of this starter.',current)
+            if r.getheader('Transfer-Encoding') or r.getheader('Content-Range'):raise _source_error(422,'Chunked and partial upstream responses are not supported.',current)
+            if r.getheader('Content-Encoding','identity').lower()!='identity':raise _source_error(422,'Compressed HTTP transfer is not supported.',current)
+            name=unquote(urlsplit(current).path.rsplit('/',1)[-1]) or 'download'
+            name=re.sub(r'[^\w.() -]','_',name).strip('. ')[:120] or 'download'
+            if Path(name).suffix.lower() in DANGEROUS_EXTENSIONS:raise _source_error(422,'Executable and active web file names are not supported.',current)
+            return conn,r,{'name':name,'host':host,'size':size,'mime':ct}
+        except HTTPException:conn.close();raise
+        except TimeoutError:conn.close();raise HTTPException(504,'Source request timed out.')
+        except (OSError,http.client.HTTPException,ValueError,TypeError):
+            conn.close()
+            if time.monotonic()>=deadline:raise HTTPException(504,'Source request timed out.')
+            raise HTTPException(502,'Unable to reach the source or read its file information.')
 
 def peer_of(request):
     return client_key(request,TRUSTED_PROXIES)
@@ -197,6 +228,41 @@ def mastodon(data:Input,request:Request):
     try:return mastodon_attachments(data.url,deadline)
     finally:release(token)
 
+def resolver_error(error):
+    return HTTPException(error.status,detail={'code':error.code,'message':error.message})
+
+def resolve_media_page(raw,deadline):
+    binary=ytdlp.find_ytdlp()
+    if not binary:
+        raise resolver_error(resolver.ExtractionError('extractor_unavailable','Media extraction from web pages requires the yt-dlp extractor, which is not installed on this server.'))
+    try:
+        return ytdlp.metadata(raw,deadline,resolve_public_proxy,ytdlp_bin=binary)
+    except resolver.ExtractionError as error:
+        raise resolver_error(error)
+
+def resolve_url(raw,deadline):
+    try:destination(raw,deadline)
+    except TimeoutError:raise HTTPException(504,'Source request timed out.')
+    if resolver.is_mastodon_status(raw):
+        return {'kind':'choices',**mastodon_attachments(raw,deadline)}
+    if resolver.is_shared_or_media_page(raw):
+        return resolve_media_page(raw,deadline)
+    try:
+        c,r,meta=source(raw,'HEAD',deadline);c.close()
+        return {'kind':'file',**meta}
+    except HTTPException as error:
+        if error.status_code in (413,503,504):
+            raise
+        target=getattr(error,'final_url',None) or raw
+        return resolve_media_page(target,deadline)
+
+@app.post('/api/resolve')
+def resolve(data:Input,request:Request):
+    token=acquire(request)
+    deadline=time.monotonic()+DEADLINE
+    try:return resolve_url(data.url,deadline)
+    finally:release(token)
+
 @app.post('/api/inspect')
 def inspect(data:Input,request:Request):
     token=acquire(request)
@@ -205,10 +271,65 @@ def inspect(data:Input,request:Request):
         c,r,meta=source(data.url,'HEAD',deadline);c.close();return meta
     finally:release(token)
 
+def verify_local_file(path,mime,size):
+    with open(path,'rb') as handle:
+        prefix=handle.read(min(512,size))
+        if len(prefix)!=min(512,size):raise ValueError('Incomplete media file.')
+        verify_prefix(mime,prefix,len(prefix)==size)
+        check=stream_verifier(prefix,mime,size)
+        if check:
+            left=size-len(prefix)
+            while left:
+                chunk=handle.read(min(65536,left))
+                if not chunk:raise ValueError('Incomplete media file.')
+                check(chunk);left-=len(chunk)
+            check(b'',final=True)
+
+def media_file(data,request,token,deadline):
+    tempdir=None;path=None
+    try:
+        try:
+            info=ytdlp.metadata(data.url,deadline,resolve_public_proxy)
+            choice=next((f for f in info['formats'] if f['id']==data.format_id),None)
+            if choice is None:
+                raise resolver.ExtractionError('invalid_format','Choose one of the listed media formats.')
+            item=ytdlp.download(data.url,data.format_id,deadline,resolve_public_proxy,platform=info['platform'])
+        except resolver.ExtractionError as error:
+            raise resolver_error(error)
+        tempdir=item['tempdir'];path=Path(item['path'])
+        meta={'name':item['name'],'host':urlsplit(data.url).hostname or 'media','size':item['size'],'mime':item['mime']}
+        if ((data.expected_name is not None and data.expected_name!=meta['name']) or
+            (data.expected_mime is not None and data.expected_mime!=meta['mime']) or
+            (data.expected_size is not None and data.expected_size!=meta['size'])):
+            raise HTTPException(409,'The file changed since inspection. Inspect the link again.')
+        if meta['mime'] not in SUPPORTED_MIMES:
+            raise HTTPException(422,detail={'code':'unsupported_container','message':'The extracted media container is not supported.'})
+        try:verify_local_file(path,meta['mime'],meta['size'])
+        except (ValueError,OSError):
+            raise HTTPException(422,detail={'code':'invalid_media','message':'The extracted media did not pass content validation.'})
+        guarded(lambda:quotas.reserve_bytes(token,peer_of(request),meta['size']))
+    except Exception:
+        if tempdir:shutil.rmtree(tempdir,ignore_errors=True)
+        release(token)
+        raise
+    def stream_file():
+        try:
+            with open(path,'rb') as handle:
+                while True:
+                    chunk=handle.read(65536)
+                    if not chunk:break
+                    yield chunk
+        finally:
+            shutil.rmtree(tempdir,ignore_errors=True)
+            release(token)
+    return StreamingResponse(stream_file(),media_type='application/octet-stream',headers={'Content-Length':str(meta['size']),'Content-Disposition':"attachment; filename*=UTF-8''"+quote(meta['name']),'X-ShareSave-Name':quote(meta['name'],safe=''),'X-ShareSave-Mime':meta['mime'],'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
+
 @app.post('/api/file')
 def file(data:FileInput,request:Request):
     token=acquire(request)
     deadline=time.monotonic()+DEADLINE
+    if data.format_id is not None:
+        return media_file(data,request,token,deadline)
     try:
         c,r,meta=source(data.url,'GET',deadline)
         if ((data.expected_name is not None and data.expected_name!=meta['name']) or
