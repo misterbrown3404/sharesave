@@ -1,6 +1,6 @@
 """Small, explicit file-signature gate for the direct-file relay.
 
-Checks container headers, JSON syntax, CSV structure and ZIP/OOXML/GZIP
+Checks container headers, JSON syntax, CSV structure and ZIP/OOXML/GZIP/TAR
 containers; not safety, semantics or malware status.
 """
 import codecs, re, struct, zlib
@@ -49,6 +49,39 @@ GZIP_MAX_UNCOMPRESSED = 64 * 1024 * 1024
 GZIP_MAX_RATIO = 100
 GZIP_MAX_RATIO_FLOOR = 1024 * 1024
 GZIP_OUTPUT_CHUNK = 65536
+TAR_BLOCK = 512
+TAR_MAX_ENTRIES = 2048
+TAR_MAX_NAME = 4096
+TAR_MAX_TOTAL_CONTENT = 64 * 1024 * 1024
+TAR_TYPES = {b'0': 'file', b'\x00': 'file', b'5': 'dir'}
+TAR_VERSIONS = {b'00', b'\x00\x00', b' \x00', b'  '}
+
+
+def _tar_octal(field, label):
+    text = field.strip(b' \x00')
+    if not text or any(byte < 48 or byte > 55 for byte in text):
+        raise ValueError('TAR response has an invalid %s field.' % label)
+    return int(text, 8)
+
+
+def _tar_path(raw_name, raw_prefix):
+    name = raw_name.split(b'\x00', 1)[0]
+    prefix = raw_prefix.split(b'\x00', 1)[0]
+    combined = prefix + b'/' + name if prefix else name
+    try:
+        text = combined.decode('utf-8')
+    except UnicodeDecodeError:
+        raise ValueError('TAR response contains an invalid entry name.')
+    if not text or len(text) > TAR_MAX_NAME or any(ord(c) < 32 or ord(c) == 127 for c in text):
+        raise ValueError('TAR response contains an unsafe or oversized entry name.')
+    normalized = text.replace('\\', '/')
+    if normalized.startswith('/') or re.match(r'^[A-Za-z]:', normalized):
+        raise ValueError('TAR response contains an unsafe entry name.')
+    is_dir = normalized.endswith('/')
+    core = normalized[:-1] if is_dir else normalized
+    if not core or any(part in ('', '.', '..') for part in core.split('/')):
+        raise ValueError('TAR response contains an unsafe entry name.')
+    return core, is_dir
 
 
 def has_active_markup(data):
@@ -817,6 +850,158 @@ class GZIPStreamVerifier:
         return True
 
 
+class TARStreamVerifier:
+    """Incremental POSIX ustar TAR structure, checksum and path-policy check.
+
+    Accepts regular files and directories only, rejects links, devices, sparse
+    and PAX/GNU extension metadata, validates header checksums, octal fields,
+    entry padding, the two-block end marker and trailing zero padding, bounds
+    entry names/counts/content, and rejects unsafe/duplicate paths and
+    dangerous filename extensions.
+    """
+    def __init__(self, total_size):
+        if total_size % TAR_BLOCK != 0:
+            raise ValueError('TAR response length is not a multiple of 512 bytes.')
+        self.total_size = total_size
+        self.buf = bytearray()
+        self.consumed = 0
+        self.state = 'header'
+        self.done = False
+        self.paths = set()
+        self.entries = 0
+        self.declared_content = 0
+        self.data_left = 0
+        self.pad_left = 0
+        self.zero_bytes = 0
+
+    def feed(self, data, final=False):
+        if data:
+            if self.done:
+                raise ValueError('TAR response has trailing data.')
+            if self.consumed + len(self.buf) + len(data) > self.total_size:
+                raise ValueError('TAR response has trailing data or an unexpected length.')
+            self.buf.extend(data)
+        self._drain()
+        if final and not self.done:
+            raise ValueError('TAR response is incomplete.')
+
+    def _take(self, count):
+        data = bytes(self.buf[:count])
+        del self.buf[:count]
+        self.consumed += count
+        return data
+
+    def _drain(self):
+        while True:
+            if self.state == 'done':
+                if self.buf or self.consumed != self.total_size:
+                    raise ValueError('TAR response has trailing data or an unexpected length.')
+                return
+            if self.state == 'header':
+                if len(self.buf) < TAR_BLOCK:
+                    return
+                raw = self._take(TAR_BLOCK)
+                if not any(raw):
+                    self.zero_bytes = TAR_BLOCK
+                    self.state = 'end'
+                else:
+                    self._header(raw)
+                continue
+            if self.state == 'data':
+                if not self._data():
+                    return
+                continue
+            if self.state == 'pad':
+                if not self._pad():
+                    return
+                continue
+            if self.state == 'end':
+                if not self._end():
+                    return
+                continue
+            raise ValueError('TAR response has an invalid state.')
+
+    def _header(self, raw):
+        offset = self.consumed - TAR_BLOCK
+        if self.entries >= TAR_MAX_ENTRIES:
+            raise ValueError('TAR response contains too many entries.')
+        stored = _tar_octal(raw[148:156], 'checksum')
+        computed = sum(raw[:148]) + 8 * 32 + sum(raw[156:])
+        if stored != computed:
+            raise ValueError('TAR response header checksum does not match.')
+        if raw[257:262] != b'ustar' or raw[262] not in (0, 32) or raw[263:265] not in TAR_VERSIONS:
+            raise ValueError('TAR response uses an unsupported header format.')
+        kind = raw[156:157]
+        if kind not in TAR_TYPES:
+            raise ValueError('TAR response contains an unsupported entry type.')
+        size = _tar_octal(raw[124:136], 'size')
+        if kind == b'5' and size != 0:
+            raise ValueError('TAR response directory entry has nonzero size.')
+        core, path_is_dir = _tar_path(raw[0:100], raw[345:500])
+        if kind != b'5' and path_is_dir:
+            raise ValueError('TAR response regular file name ends with a slash.')
+        key = core.casefold()
+        if key in self.paths:
+            raise ValueError('TAR response contains duplicate entry names.')
+        self.paths.add(key)
+        if kind != b'5':
+            base = core.rsplit('/', 1)[-1].lower()
+            suffix = '.' + base.rsplit('.', 1)[1] if '.' in base else ''
+            if suffix in ARCHIVE_DANGEROUS_EXTENSIONS:
+                raise ValueError('TAR response contains an executable or active entry.')
+        padded = ((size + TAR_BLOCK - 1) // TAR_BLOCK) * TAR_BLOCK
+        if offset + TAR_BLOCK + padded > self.total_size:
+            raise ValueError('TAR response entry extends beyond the file.')
+        self.entries += 1
+        self.declared_content += size
+        if self.declared_content > TAR_MAX_TOTAL_CONTENT:
+            raise ValueError('TAR response content exceeds the allowed size.')
+        self.data_left = size
+        self.pad_left = padded - size
+        if size:
+            self.state = 'data'
+        elif self.pad_left:
+            self.state = 'pad'
+        else:
+            self.state = 'header'
+
+    def _data(self):
+        if not self.buf:
+            return False
+        take = min(len(self.buf), self.data_left, 65536)
+        self._take(take)
+        self.data_left -= take
+        if self.data_left == 0:
+            self.state = 'pad' if self.pad_left else 'header'
+        return True
+
+    def _pad(self):
+        if not self.buf:
+            return False
+        take = min(len(self.buf), self.pad_left, 65536)
+        raw = self._take(take)
+        if any(raw):
+            raise ValueError('TAR response entry padding is not zero.')
+        self.pad_left -= take
+        if self.pad_left == 0:
+            self.state = 'header'
+        return True
+
+    def _end(self):
+        if self.buf:
+            raw = self._take(len(self.buf))
+            if any(raw):
+                raise ValueError('TAR response has trailing data after its end-of-archive marker.')
+            self.zero_bytes += len(raw)
+        if self.consumed == self.total_size:
+            if self.zero_bytes < 2 * TAR_BLOCK:
+                raise ValueError('TAR response is missing its end-of-archive marker.')
+            self.state = 'done'
+            self.done = True
+            return True
+        return False
+
+
 def signature(data):
     if data.startswith(b'\xff\xd8\xff'):return 'jpeg'
     if data.startswith(b'\x89PNG\r\n\x1a\n'):return 'png'
@@ -895,7 +1080,7 @@ def text_stream_verifier(prefix, mime='text/plain'):
 
 
 def stream_verifier(prefix, mime, total_size):
-    """Continue whole-stream checks for text, ZIP/OOXML and GZIP responses."""
+    """Continue whole-stream checks for text, ZIP/OOXML, GZIP and TAR responses."""
     if mime in TEXT_MIMES:
         return text_stream_verifier(prefix, mime)
     if mime in ZIP_MIMES:
@@ -904,6 +1089,10 @@ def stream_verifier(prefix, mime, total_size):
         return check.feed
     if mime == 'application/gzip':
         check = GZIPStreamVerifier(total_size)
+        check.feed(prefix)
+        return check.feed
+    if mime == 'application/x-tar':
+        check = TARStreamVerifier(total_size)
         check.feed(prefix)
         return check.feed
     return None

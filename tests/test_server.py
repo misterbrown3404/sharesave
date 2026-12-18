@@ -1,4 +1,4 @@
-import unittest, time, tempfile, sqlite3, asyncio, json, io, struct, zipfile, gzip, random
+import unittest, time, tempfile, sqlite3, asyncio, json, io, struct, zipfile, gzip, random, tarfile
 from unittest.mock import patch,MagicMock
 from urllib.parse import quote
 from fastapi.testclient import TestClient
@@ -12,6 +12,17 @@ def make_zip(entries, compression=zipfile.ZIP_STORED, comment=b''):
         for name,data in entries:archive.writestr(name,data)
         if comment:archive.comment=comment
     return buffer.getvalue()
+
+def make_tar(entries):
+    buffer=io.BytesIO()
+    with tarfile.open(fileobj=buffer,mode='w',format=tarfile.USTAR_FORMAT) as archive:
+        for name,data in entries:
+            info=tarfile.TarInfo(name);info.mtime=0;info.mode=0o644;info.size=len(data)
+            archive.addfile(info,io.BytesIO(data))
+    doc=buffer.getvalue();last=0
+    for offset in range(0,len(doc),512):
+        if any(doc[offset:offset+512]):last=offset+512
+    return doc[:last+1024]
 class Tests(unittest.TestCase):
     def setUp(self):
         self.tempdir=tempfile.TemporaryDirectory()
@@ -396,6 +407,47 @@ class Tests(unittest.TestCase):
         with patch('server.source',return_value=(con,r,meta)):
             with self.assertRaises(Exception):
                 TestClient(server.app).post('/api/file',json={'url':'https://example.com/b.gz'})
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_valid_tar_transfer_with_split_prefix(self):
+        rng=random.Random(13)
+        payload=bytes(rng.getrandbits(8) for _ in range(2048))
+        body=make_tar([('data.bin',payload)])
+        self.assertGreater(len(body),512)
+        prefix,chunk=body[:512],body[512:]
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'a.tar','size':len(body),'host':'example.com','mime':'application/x-tar'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.tar'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,body)
+        self.assertEqual(res.headers['x-sharesave-mime'],'application/x-tar')
+        self.assertEqual(res.headers['content-length'],str(len(body)))
+        con.close.assert_called()
+    def test_invalid_tar_prefix_rejected_before_headers(self):
+        body=make_tar([('a.txt',b'hello')])[:512]
+        con=MagicMock();r=MagicMock();r.read1.return_value=body
+        meta={'name':'a.tar','size':len(body),'host':'example.com','mime':'application/x-tar'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.tar'})
+        self.assertEqual(res.status_code,422)
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_streamed_tar_failure_aborts_and_releases(self):
+        rng=random.Random(15)
+        payload=bytes(rng.getrandbits(8) for _ in range(700))
+        body=bytearray(make_tar([('data.bin',payload)]))
+        self.assertGreater(len(body),512)
+        body[512+len(payload)]^=1
+        body=bytes(body)
+        prefix,chunk=body[:512],body[512:]
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'a.tar','size':len(body),'host':'example.com','mime':'application/x-tar'}
+        with patch('server.source',return_value=(con,r,meta)):
+            with self.assertRaises(Exception):
+                TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.tar'})
         con.close.assert_called()
         with server.quotas.transaction() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)

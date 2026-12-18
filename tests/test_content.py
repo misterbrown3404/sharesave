@@ -1,4 +1,4 @@
-import gzip, io, struct, unittest, zipfile, zlib
+import gzip, io, struct, tarfile, unittest, zipfile, zlib
 from unittest.mock import patch
 
 from content import SUPPORTED_MIMES, signature, verify_prefix, text_stream_verifier, stream_verifier
@@ -44,6 +44,47 @@ def make_gzip(payload, flags=0, extra=b'', name=b'', comment=b'', bad_hcrc=False
 def verify_gzip_stream(doc, chunk=7):
     verify_prefix('application/gzip', doc[:512])
     check = stream_verifier(doc[:min(chunk, len(doc))], 'application/gzip', len(doc))
+    for offset in range(min(chunk, len(doc)), len(doc), chunk):
+        check(doc[offset:offset + chunk])
+    check(b'', final=True)
+
+
+def make_tar(entries, format=tarfile.USTAR_FORMAT, full=False):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode='w', format=format) as archive:
+        for name, data in entries:
+            info = tarfile.TarInfo(name)
+            info.mtime = 0
+            if name.endswith('/'):
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                info.size = 0
+                archive.addfile(info)
+            else:
+                info.mode = 0o644
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+    doc = buffer.getvalue()
+    if full:
+        return doc
+    last = 0
+    for offset in range(0, len(doc), 512):
+        if any(doc[offset:offset + 512]):
+            last = offset + 512
+    return doc[:last + 1024] if last else doc[:1024]
+
+
+def resign_tar_header(block):
+    raw = bytearray(block)
+    raw[148:156] = b' ' * 8
+    checksum = sum(raw)
+    raw[148:156] = ('%06o\x00 ' % checksum).encode()
+    return bytes(raw)
+
+
+def verify_tar_stream(doc, chunk=7, mime='application/x-tar'):
+    verify_prefix(mime, doc[:512])
+    check = stream_verifier(doc[:min(chunk, len(doc))], mime, len(doc))
     for offset in range(min(chunk, len(doc)), len(doc), chunk):
         check(doc[offset:offset + chunk])
     check(b'', final=True)
@@ -376,6 +417,96 @@ class ContentTests(unittest.TestCase):
         with patch('content.GZIP_MAX_UNCOMPRESSED', 100000):
             with self.assertRaisesRegex(ValueError, 'expands beyond the allowed size'):
                 verify_gzip_stream(gzip.compress(b'b' * 200000), chunk=4096)
+
+    def test_tar_stream_verifier_accepts_valid_ustar_archives(self):
+        compact = make_tar([
+            ('a.txt', b'hello'), ('dir/', b''),
+            ('dir/b.bin', bytes(range(256)) * 2), ('zero', b''),
+        ])
+        for split in range(len(compact) + 1):
+            with self.subTest(split=split):
+                check = stream_verifier(compact[:split], 'application/x-tar', len(compact))
+                check(compact[split:], final=True)
+        check = stream_verifier(b'', 'application/x-tar', len(compact))
+        for byte in compact:
+            check(bytes([byte]))
+        check(b'', final=True)
+        verify_tar_stream(make_tar([('a.txt', b'hello')]), chunk=1)
+        verify_tar_stream(make_tar([('a.txt', b'hello')], full=True), chunk=777)
+        verify_tar_stream(make_tar([('a.txt', b'hello')], format=tarfile.GNU_FORMAT), chunk=7)
+        large = make_tar([('large.bin', bytes(range(256)) * 400)])
+        for chunk in (512, 4096, 70000):
+            with self.subTest(chunk=chunk):
+                verify_tar_stream(large, chunk=chunk)
+        empty = b'\x00' * 1024
+        check = stream_verifier(empty[:100], 'application/x-tar', 1024)
+        check(empty[100:], final=True)
+
+    def test_tar_stream_verifier_rejects_malformed_and_unsafe_archives(self):
+        base = make_tar([('a.txt', b'hello')])
+        with self.assertRaisesRegex(ValueError, 'multiple of 512'):
+            verify_tar_stream(base + b'x', chunk=512)
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            verify_tar_stream(base[:1024], chunk=512)
+        with self.assertRaisesRegex(ValueError, 'end-of-archive marker'):
+            verify_tar_stream(base[:-512], chunk=512)
+        with self.assertRaisesRegex(ValueError, 'trailing data after its end-of-archive marker'):
+            verify_tar_stream(base + b'X' * 512, chunk=512)
+        bad = bytearray(base)
+        bad[10] ^= 1
+        with self.assertRaisesRegex(ValueError, 'header checksum'):
+            verify_tar_stream(bytes(bad), chunk=512)
+        bad = bytearray(base)
+        header = bytearray(bad[:512])
+        header[263:265] = b'99'
+        bad[:512] = resign_tar_header(bytes(header))
+        with self.assertRaisesRegex(ValueError, 'unsupported header format'):
+            verify_tar_stream(bytes(bad), chunk=512)
+        bad = bytearray(base)
+        bad[124:136] = b'0000000x007\x00'
+        bad[:512] = resign_tar_header(bad[:512])
+        with self.assertRaisesRegex(ValueError, 'invalid size field'):
+            verify_tar_stream(bytes(bad), chunk=512)
+        bad = bytearray(base)
+        bad[124:136] = b'00000004000\x00'
+        bad[:512] = resign_tar_header(bad[:512])
+        with self.assertRaisesRegex(ValueError, 'extends beyond the file'):
+            verify_tar_stream(bytes(bad), chunk=512)
+        bad = bytearray(base)
+        bad[156:157] = b'2'
+        bad[:512] = resign_tar_header(bad[:512])
+        with self.assertRaisesRegex(ValueError, 'unsupported entry type'):
+            verify_tar_stream(bytes(bad), chunk=512)
+        bad = bytearray(make_tar([('dir/', b'')]))
+        bad[124:136] = b'00000000005\x00'
+        bad[:512] = resign_tar_header(bad[:512])
+        with self.assertRaisesRegex(ValueError, 'directory entry has nonzero size'):
+            verify_tar_stream(bytes(bad), chunk=512)
+        bad = bytearray(make_tar([('a', b'hello')]))
+        bad[512 + 5] = 1
+        with self.assertRaisesRegex(ValueError, 'padding is not zero'):
+            verify_tar_stream(bytes(bad), chunk=512)
+        with self.assertRaisesRegex(ValueError, 'unsafe entry name'):
+            bad = bytearray(make_tar([('a.txt', b'x')]))
+            bad[0:5] = b'../ev'
+            bad[:512] = resign_tar_header(bad[:512])
+            verify_tar_stream(bytes(bad), chunk=512)
+        for name in ['../evil.txt', '/abs.txt', 'dir/../x', 'a//b', 'C:/evil.txt', 'dir\\..\\x']:
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, 'unsafe entry name'):
+                    verify_tar_stream(make_tar([(name, b'x')]), chunk=512)
+        for name in ['page.html', 'run.exe', 'script.js']:
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, 'executable or active entry'):
+                    verify_tar_stream(make_tar([(name, b'x')]), chunk=512)
+        with self.assertRaisesRegex(ValueError, 'duplicate entry names'):
+            verify_tar_stream(make_tar([('a.txt', b'x'), ('A.TXT', b'y')]), chunk=512)
+        with patch('content.TAR_MAX_ENTRIES', 2):
+            with self.assertRaisesRegex(ValueError, 'too many entries'):
+                verify_tar_stream(make_tar([('a', b''), ('b', b''), ('c', b'')]), chunk=512)
+        with patch('content.TAR_MAX_TOTAL_CONTENT', 3):
+            with self.assertRaisesRegex(ValueError, 'content exceeds the allowed size'):
+                verify_tar_stream(base, chunk=512)
 
 
 if __name__ == '__main__':
