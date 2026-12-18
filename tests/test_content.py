@@ -1,6 +1,24 @@
-import unittest
+import io, struct, unittest, zipfile
 
-from content import SUPPORTED_MIMES, signature, verify_prefix, text_stream_verifier
+from content import SUPPORTED_MIMES, signature, verify_prefix, text_stream_verifier, stream_verifier
+
+
+def make_zip(entries, compression=zipfile.ZIP_DEFLATED, comment=b''):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', compression=compression) as archive:
+        for name, data in entries:
+            archive.writestr(name, data)
+        if comment:
+            archive.comment = comment
+    return buffer.getvalue()
+
+
+def verify_zip_stream(doc, mime='application/zip', chunk=7):
+    verify_prefix(mime, doc[:512])
+    check = stream_verifier(doc[:min(chunk, len(doc))], mime, len(doc))
+    for offset in range(min(chunk, len(doc)), len(doc), chunk):
+        check(doc[offset:offset + chunk])
+    check(b'', final=True)
 
 
 class ContentTests(unittest.TestCase):
@@ -140,6 +158,120 @@ class ContentTests(unittest.TestCase):
         check = text_stream_verifier(b'ok')
         with self.assertRaises(ValueError):
             check(b'<HTML>')
+
+    def test_zip_stream_verifier_accepts_valid_archives(self):
+        doc = make_zip(
+            [('hello.txt', b'hello world\n'), ('dir/', b''),
+             ('dir/data.bin', bytes(range(256)) * 40), ('café.txt', 'café'.encode())],
+            comment=b'note',
+        )
+        for split in range(len(doc) + 1):
+            with self.subTest(split=split):
+                check = stream_verifier(doc[:split], 'application/zip', len(doc))
+                check(doc[split:], final=True)
+        check = stream_verifier(b'', 'application/zip', len(doc))
+        for byte in doc:
+            check(bytes([byte]))
+        check(b'', final=True)
+        verify_zip_stream(make_zip([]), chunk=1)
+        big = make_zip(
+            [('large.bin', bytes((i * 7) % 251 for i in range(200000)))],
+            compression=zipfile.ZIP_DEFLATED,
+        )
+        check = stream_verifier(b'', 'application/zip', len(big))
+        for offset in range(0, len(big), 1024):
+            check(big[offset:offset + 1024])
+        check(b'', final=True)
+        ooxml = [
+            ('application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'word/document.xml'),
+            ('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'xl/workbook.xml'),
+            ('application/vnd.openxmlformats-officedocument.presentationml.presentation', 'ppt/presentation.xml'),
+        ]
+        for mime, required in ooxml:
+            with self.subTest(mime=mime):
+                package = make_zip([
+                    ('[Content_Types].xml', b'<Types/>'), ('_rels/.rels', b'<Relationships/>'),
+                    (required, b'<root/>'), ('docProps/app.xml', b'<Properties/>'),
+                    ('word/media/image1.png', b'png'),
+                ])
+                verify_zip_stream(package, mime, chunk=5)
+
+    def test_zip_stream_verifier_rejects_malformed_and_unsafe_archives(self):
+        base = make_zip([('a.txt', b'hello')], compression=zipfile.ZIP_STORED)
+        for doc, message in [(base[:-1], 'incomplete'), (base + b'x', 'trailing data')]:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    verify_zip_stream(doc, chunk=3)
+        with self.assertRaisesRegex(ValueError, 'invalid record signature'):
+            stream_verifier(b'NOPE', 'application/zip', len(base))
+        encrypted = bytearray(base)
+        struct.pack_into('<H', encrypted, 6, struct.unpack_from('<H', encrypted, 6)[0] | 1)
+        descriptor = bytearray(base)
+        struct.pack_into('<H', descriptor, 6, struct.unpack_from('<H', descriptor, 6)[0] | 8)
+        unsupported_method = bytearray(base)
+        struct.pack_into('<H', unsupported_method, 8, 99)
+        zip64 = bytearray(base)
+        struct.pack_into('<I', zip64, 18, 0xffffffff)
+        too_large = bytearray(base)
+        struct.pack_into('<I', too_large, 22, 64 * 1024 * 1024 + 1)
+        central_mismatch = bytearray(base)
+        central_at = base.rfind(b'PK\x01\x02')
+        struct.pack_into('<I', central_mismatch, central_at + 16, 12345)
+        bad_crc = bytearray(base)
+        bad_crc[base.index(b'hello')] ^= 1
+        corrupt_deflate = bytearray(make_zip([('a.txt', b'hello world ' * 20)]))
+        corrupt_deflate[40] ^= 0xff
+        cases = [
+            (bytes(encrypted), 'encrypted entries'),
+            (bytes(descriptor), 'data descriptors'),
+            (bytes(unsupported_method), 'unsupported compression method'),
+            (bytes(zip64), 'ZIP64 archives are not supported'),
+            (bytes(too_large), 'entry is too large'),
+            (bytes(central_mismatch), 'central directory does not match local headers'),
+            (bytes(bad_crc), 'size or checksum does not match'),
+            (bytes(corrupt_deflate), 'corrupt|does not match|exceeds its declared size'),
+        ]
+        for doc, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    verify_zip_stream(doc, chunk=5)
+        for name in ['../evil.txt', '/abs.txt', 'dir\\..\\evil.txt', 'C:/evil.txt', 'a//b.txt']:
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, 'unsafe entry name'):
+                    verify_zip_stream(make_zip([(name, b'x')]), chunk=5)
+        with self.assertRaisesRegex(ValueError, 'duplicate entry names'):
+            verify_zip_stream(make_zip([('a.txt', b'x'), ('A.TXT', b'y')]), chunk=5)
+        for name in ['page.html', 'run.exe', 'script.js']:
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, 'executable or active entry'):
+                    verify_zip_stream(make_zip([(name, b'x')]), chunk=5)
+        with self.assertRaisesRegex(ValueError, 'compression ratio is too high'):
+            verify_zip_stream(make_zip([('zeros.bin', b'\x00' * (2 * 1024 * 1024))]), chunk=4096)
+        with self.assertRaisesRegex(ValueError, 'too many entries'):
+            verify_zip_stream(make_zip([(f'f{i}.txt', b'') for i in range(2049)],
+                                       compression=zipfile.ZIP_STORED), chunk=4096)
+        docx_mime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        ooxml_cases = [
+            ([('word/vbaProject.bin', b'x')], 'macros'),
+            ([('word/vbaData.xml', b'x')], 'macros'),
+            ([('word/activeX/activeX1.xml', b'x')], 'ActiveX or embedded'),
+            ([('word/embeddings/oleObject1.bin', b'x')], 'ActiveX or embedded'),
+            ([('word/media/payload.html', b'x')], 'executable or active part'),
+        ]
+        for extra, message in ooxml_cases:
+            with self.subTest(message=message):
+                package = make_zip([
+                    ('[Content_Types].xml', b'<Types/>'),
+                    ('word/document.xml', b'<root/>'),
+                ] + extra)
+                with self.assertRaisesRegex(ValueError, message):
+                    verify_zip_stream(package, docx_mime, chunk=5)
+        with self.assertRaisesRegex(ValueError, 'missing required document parts'):
+            verify_zip_stream(make_zip([('[Content_Types].xml', b'<Types/>')]), docx_mime, chunk=5)
+        with self.assertRaisesRegex(ValueError, 'missing required document parts'):
+            verify_zip_stream(make_zip([
+                ('[Content_Types].xml', b'<Types/>'), ('word/document.xml', b'<root/>'),
+            ]), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', chunk=5)
 
 
 if __name__ == '__main__':

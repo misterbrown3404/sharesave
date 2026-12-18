@@ -1,10 +1,17 @@
-import unittest, time, tempfile, sqlite3, asyncio, json
+import unittest, time, tempfile, sqlite3, asyncio, json, io, struct, zipfile
 from unittest.mock import patch,MagicMock
 from urllib.parse import quote
 from fastapi.testclient import TestClient
 from fastapi import HTTPException
 import server
 from quotas import SharedQuota, CLIENT_REQUESTS, GLOBAL_ACTIVE
+
+def make_zip(entries, compression=zipfile.ZIP_STORED, comment=b''):
+    buffer=io.BytesIO()
+    with zipfile.ZipFile(buffer,'w',compression=compression) as archive:
+        for name,data in entries:archive.writestr(name,data)
+        if comment:archive.comment=comment
+    return buffer.getvalue()
 class Tests(unittest.TestCase):
     def setUp(self):
         self.tempdir=tempfile.TemporaryDirectory()
@@ -277,6 +284,73 @@ class Tests(unittest.TestCase):
             res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.csv'})
         self.assertEqual(res.status_code,200)
         self.assertEqual(res.content,body)
+    def test_valid_ooxml_and_zip_transfer_with_mime_headers(self):
+        docx_mime='application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        cases=[
+            ('a.zip','application/zip',make_zip([('a.txt',b'hello')])),
+            ('a.docx',docx_mime,make_zip([
+                ('[Content_Types].xml',b'<Types/>'),('word/document.xml',b'<document/>'),
+            ])),
+        ]
+        for name,mime,body in cases:
+            with self.subTest(mime=mime):
+                self.assertLessEqual(len(body),512)
+                con=MagicMock();r=MagicMock();r.read1.return_value=body
+                meta={'name':name,'size':len(body),'host':'example.com','mime':mime}
+                with patch('server.source',return_value=(con,r,meta)):
+                    res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/'+name})
+                self.assertEqual(res.status_code,200)
+                self.assertEqual(res.content,body)
+                self.assertEqual(res.headers['x-sharesave-mime'],mime)
+                self.assertEqual(res.headers['content-length'],str(len(body)))
+                con.close.assert_called()
+    def test_invalid_zip_prefix_rejected_before_headers(self):
+        docx_mime='application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        cases=[
+            ('a.zip','application/zip',make_zip([('../evil.txt',b'x')])),
+            ('a.zip','application/zip',make_zip([('a.txt',b'hello')])[:-1]),
+            ('a.docx',docx_mime,make_zip([('[Content_Types].xml',b'<Types/>')])),
+        ]
+        for name,mime,body in cases:
+            with self.subTest(name=name,mime=mime,length=len(body)):
+                con=MagicMock();r=MagicMock();r.read1.return_value=body
+                meta={'name':name,'size':len(body),'host':'example.com','mime':mime}
+                with patch('server.source',return_value=(con,r,meta)):
+                    res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/'+name})
+                self.assertEqual(res.status_code,422)
+                con.close.assert_called()
+                with server.quotas.transaction() as db:
+                    self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+    def test_zip_split_across_prefix_transfers(self):
+        body=make_zip([('data.bin',bytes(range(256))*8)])
+        self.assertGreater(len(body),512)
+        prefix,chunk=body[:512],body[512:]
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'a.zip','size':len(body),'host':'example.com','mime':'application/zip'}
+        with patch('server.source',return_value=(con,r,meta)):
+            res=TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.zip'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.content,body)
+        self.assertEqual(res.headers['x-sharesave-mime'],'application/zip')
+        con.close.assert_called()
+    def test_streamed_zip_failure_aborts_and_releases(self):
+        payload=bytes(range(256))*6
+        body=make_zip([('data.bin',payload)])
+        name_len,extra_len=struct.unpack_from('<HH',body,26)
+        payload_start=30+name_len+extra_len
+        corrupted=bytearray(body)
+        corrupted[payload_start+700]^=0xff
+        corrupted=bytes(corrupted)
+        self.assertGreater(len(corrupted),512)
+        prefix,chunk=corrupted[:512],corrupted[512:]
+        con=MagicMock();r=MagicMock();r.read1.side_effect=[prefix,chunk]
+        meta={'name':'a.zip','size':len(corrupted),'host':'example.com','mime':'application/zip'}
+        with patch('server.source',return_value=(con,r,meta)):
+            with self.assertRaises(Exception):
+                TestClient(server.app).post('/api/file',json={'url':'https://example.com/a.zip'})
+        con.close.assert_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
     def test_changed_get_metadata_rejected_before_streaming(self):
         base={'url':'https://example.com/a.txt','expected_name':'a.txt','expected_mime':'text/plain','expected_size':3}
         meta={'name':'a.txt','size':3,'host':'example.com','mime':'text/plain'}

@@ -1,8 +1,9 @@
 """Small, explicit file-signature gate for the direct-file relay.
 
-This checks container headers, JSON syntax and CSV structure; not safety or semantics.
+Checks container headers, JSON syntax, CSV structure and ZIP/OOXML containers;
+not safety, semantics or malware status.
 """
-import codecs, re
+import codecs, re, struct, zlib
 
 TEXT_MIMES = {'text/plain', 'text/csv', 'application/json'}
 ZIP_MIMES = {
@@ -26,6 +27,22 @@ DANGEROUS_EXTENSIONS = {
 }
 ACTIVE_MARKERS = (b'<!doctype html', b'<html', b'<script', b'<svg', b'<?xml')
 _MARKER_OVERLAP = max(map(len, ACTIVE_MARKERS)) - 1
+ARCHIVE_DANGEROUS_EXTENSIONS = DANGEROUS_EXTENSIONS | {
+    '.dll', '.msi', '.scr', '.com', '.vbs', '.vbe', '.wsf', '.wsh',
+    '.hta', '.lnk', '.url', '.reg', '.pif', '.cpl', '.gadget',
+}
+OOXML_REQUIRED = {
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ('word/document.xml',),
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ('xl/workbook.xml',),
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation': ('ppt/presentation.xml',),
+}
+ZIP_MAX_ENTRIES = 2048
+ZIP_MAX_NAME = 4096
+ZIP_MAX_ENTRY_UNCOMPRESSED = 64 * 1024 * 1024
+ZIP_MAX_TOTAL_UNCOMPRESSED = 64 * 1024 * 1024
+ZIP_MAX_RATIO = 100
+ZIP_MAX_RATIO_FLOOR = 1024 * 1024
+ZIP_ALLOWED_FLAGS = 0x0006 | 0x0800
 
 
 def has_active_markup(data):
@@ -302,6 +319,300 @@ class CSVStreamVerifier:
         self.since_newline = False
 
 
+def _zip_name_and_path(raw, flags):
+    try:
+        name = raw.decode('utf-8' if flags & 0x0800 else 'cp437')
+    except UnicodeDecodeError:
+        raise ValueError('ZIP response contains an invalid entry name.')
+    if not name or '\x00' in name or any(ord(c) < 32 or ord(c) == 127 for c in name):
+        raise ValueError('ZIP response contains an unsafe entry name.')
+    normalized = name.replace('\\', '/')
+    if normalized.startswith('/') or re.match(r'^[A-Za-z]:', normalized):
+        raise ValueError('ZIP response contains an unsafe entry name.')
+    is_dir = normalized.endswith('/')
+    core = normalized[:-1] if is_dir else normalized
+    if not core or any(part in ('', '.', '..') for part in core.split('/')):
+        raise ValueError('ZIP response contains an unsafe entry name.')
+    return normalized, is_dir
+
+
+def _zip_entry_policy(mime, normalized, is_dir):
+    lower = normalized.lower()
+    base = lower.rsplit('/', 1)[-1]
+    suffix = '.' + base.rsplit('.', 1)[1] if '.' in base else ''
+    if mime in OOXML_REQUIRED:
+        parts = lower.rstrip('/').split('/')
+        if any(part in ('activex', 'embeddings') for part in parts):
+            raise ValueError('OOXML response contains ActiveX or embedded object parts, which are not supported.')
+        if base in ('vbaproject.bin', 'vbadata.xml'):
+            raise ValueError('OOXML response contains macros, which are not supported.')
+        if not is_dir and suffix in (ARCHIVE_DANGEROUS_EXTENSIONS - {'.xml'}):
+            raise ValueError('OOXML response contains an executable or active part.')
+    elif not is_dir and suffix in ARCHIVE_DANGEROUS_EXTENSIONS:
+        raise ValueError('ZIP response contains an executable or active entry.')
+
+
+class ZIPStreamVerifier:
+    """Incremental ZIP/OOXML container, checksum and safety-policy check.
+
+    Requires non-ZIP64 single-disk archives whose local headers carry sizes (no
+    data descriptors), allows stored/deflate entries, rejects encryption, unsafe
+    paths, duplicate names, dangerous extensions, OOXML macro/ActiveX/embedded
+    parts and excessive expansion, and checks local/central/EOCD consistency and
+    entry CRCs across the whole stream.
+    """
+    def __init__(self, mime, total_size):
+        self.mime = mime
+        self.total_size = total_size
+        self.buf = bytearray()
+        self.consumed = 0
+        self.state = 'next'
+        self.central_started = False
+        self.local = []
+        self.central = []
+        self.paths = set()
+        self.files = set()
+        self.declared_uncompressed = 0
+        self.actual_uncompressed = 0
+        self.cd_start = None
+        self.cd_bytes = 0
+        self.entry = None
+        self.comment_left = 0
+        self.done = False
+
+    def feed(self, data, final=False):
+        if data:
+            if self.done:
+                raise ValueError('ZIP response has trailing data.')
+            self.buf.extend(data)
+        self._drain()
+        if final and not self.done:
+            raise ValueError('ZIP response is incomplete.')
+
+    def _take(self, count):
+        data = bytes(self.buf[:count])
+        del self.buf[:count]
+        self.consumed += count
+        return data
+
+    def _drain(self):
+        while True:
+            if self.state == 'done':
+                if self.buf or self.consumed != self.total_size:
+                    raise ValueError('ZIP response has trailing data or an unexpected length.')
+                return
+            if self.state == 'comment':
+                if not self.buf:
+                    return
+                count = min(len(self.buf), self.comment_left)
+                self._take(count)
+                self.comment_left -= count
+                if self.comment_left == 0:
+                    self.state = 'done'
+                    self.done = True
+                continue
+            if self.state == 'data':
+                if not self._data():
+                    return
+                continue
+            if len(self.buf) < 4:
+                return
+            signature = bytes(self.buf[:4])
+            if signature == b'PK\x03\x04':
+                if self.central_started:
+                    raise ValueError('ZIP response has local entries after its central directory.')
+                if len(self.buf) < 30:
+                    return
+                _, _, flags, method, _, _, crc, comp_size, uncomp_size, name_len, extra_len = struct.unpack_from(
+                    '<IHHHHHIIIHH', self.buf, 0)
+                if name_len > ZIP_MAX_NAME:
+                    raise ValueError('ZIP response contains an oversized entry name.')
+                header_len = 30 + name_len + extra_len
+                if len(self.buf) < header_len:
+                    return
+                offset = self.consumed
+                raw = self._take(header_len)
+                raw_name = raw[30:30 + name_len]
+                self._local_entry(offset, flags, method, crc, comp_size, uncomp_size, raw_name, header_len)
+            elif signature == b'PK\x01\x02':
+                if len(self.buf) < 46:
+                    return
+                (_, _, _, _, _, _, _, _, _, _, name_len, extra_len, comment_len,
+                 _, _, _, _) = struct.unpack_from('<IHHHHHHIIIHHHHHII', self.buf, 0)
+                if name_len > ZIP_MAX_NAME:
+                    raise ValueError('ZIP response contains an oversized entry name.')
+                header_len = 46 + name_len + extra_len + comment_len
+                if len(self.buf) < header_len:
+                    return
+                offset = self.consumed
+                raw = self._take(header_len)
+                self._central_entry(offset, raw, name_len, header_len)
+            elif signature == b'PK\x05\x06':
+                if len(self.buf) < 22:
+                    return
+                offset = self.consumed
+                raw = self._take(22)
+                self._eocd(offset, raw)
+            elif signature == b'PK\x07\x08':
+                raise ValueError('ZIP response uses data descriptors, which are not supported.')
+            elif signature in (b'PK\x06\x06', b'PK\x06\x07', b'PK\x05\x05'):
+                raise ValueError('ZIP64 and split archives are not supported.')
+            else:
+                raise ValueError('ZIP response has an invalid record signature.')
+
+    def _local_entry(self, offset, flags, method, crc, comp_size, uncomp_size, raw_name, header_len):
+        if len(self.local) >= ZIP_MAX_ENTRIES:
+            raise ValueError('ZIP response contains too many entries.')
+        if flags & 0x0001 or flags & 0x0040:
+            raise ValueError('ZIP response contains encrypted entries.')
+        if flags & 0x0008:
+            raise ValueError('ZIP response uses data descriptors, which are not supported.')
+        if flags & ~ZIP_ALLOWED_FLAGS:
+            raise ValueError('ZIP response uses unsupported entry flags.')
+        if method not in (0, 8):
+            raise ValueError('ZIP response uses an unsupported compression method.')
+        if comp_size == 0xffffffff or uncomp_size == 0xffffffff:
+            raise ValueError('ZIP64 archives are not supported.')
+        if uncomp_size > ZIP_MAX_ENTRY_UNCOMPRESSED:
+            raise ValueError('ZIP response entry is too large.')
+        if comp_size == 0 and uncomp_size != 0:
+            raise ValueError('ZIP response has an invalid compressed size.')
+        normalized, is_dir = _zip_name_and_path(raw_name, flags)
+        _zip_entry_policy(self.mime, normalized, is_dir)
+        key = normalized.rstrip('/').casefold()
+        if key in self.paths:
+            raise ValueError('ZIP response contains duplicate entry names.')
+        self.paths.add(key)
+        if not is_dir:
+            self.files.add(key)
+        self.declared_uncompressed += uncomp_size
+        if self.declared_uncompressed > ZIP_MAX_TOTAL_UNCOMPRESSED:
+            raise ValueError('ZIP response expands beyond the allowed size.')
+        if uncomp_size > ZIP_MAX_RATIO_FLOOR and uncomp_size > max(1, comp_size) * ZIP_MAX_RATIO:
+            raise ValueError('ZIP response compression ratio is too high.')
+        data_start = offset + header_len
+        if data_start + comp_size > self.total_size:
+            raise ValueError('ZIP response entry extends beyond the file.')
+        entry = {
+            'offset': offset, 'flags': flags, 'method': method, 'crc': crc,
+            'csize': comp_size, 'usize': uncomp_size, 'name': raw_name,
+            'left': comp_size, 'done_crc': 0, 'done_size': 0, 'inflater': None,
+        }
+        self.local.append(entry)
+        if comp_size == 0:
+            self._finish_entry(entry)
+            self.state = 'next'
+        else:
+            self.entry = entry
+            self.state = 'data'
+
+    def _central_entry(self, offset, raw, name_len, header_len):
+        (_, _, _, flags, method, _, _, crc, comp_size, uncomp_size, _, _, _, disk_start,
+         _, _, local_offset) = struct.unpack_from('<IHHHHHHIIIHHHHHII', raw, 0)
+        if disk_start != 0:
+            raise ValueError('ZIP response spans multiple disks.')
+        if flags & 0x0001 or flags & 0x0040:
+            raise ValueError('ZIP response contains encrypted entries.')
+        if len(self.central) >= len(self.local):
+            raise ValueError('ZIP response central directory does not match local headers.')
+        local = self.local[len(self.central)]
+        raw_name = raw[46:46 + name_len]
+        if (flags != local['flags'] or method != local['method'] or crc != local['crc'] or
+                comp_size != local['csize'] or uncomp_size != local['usize'] or
+                raw_name != local['name'] or local_offset != local['offset']):
+            raise ValueError('ZIP response central directory does not match local headers.')
+        if offset + header_len > self.total_size:
+            raise ValueError('ZIP response central directory extends beyond the file.')
+        if self.cd_start is None:
+            self.cd_start = offset
+        self.cd_bytes += header_len
+        self.central.append(raw_name)
+        self.central_started = True
+
+    def _eocd(self, offset, raw):
+        (_, disk_no, cd_disk, entries_disk, entries_total, cd_size, cd_offset,
+         comment_len) = struct.unpack_from('<IHHHHIIH', raw, 0)
+        if disk_no or cd_disk or entries_disk != entries_total:
+            raise ValueError('ZIP response spans multiple disks.')
+        if entries_total == 0xffff or cd_size == 0xffffffff or cd_offset == 0xffffffff:
+            raise ValueError('ZIP64 archives are not supported.')
+        if entries_total != len(self.local) or entries_total != len(self.central):
+            raise ValueError('ZIP response entry count does not match its directory.')
+        if entries_total == 0:
+            if cd_size != 0 or cd_offset != 0 or self.cd_bytes != 0:
+                raise ValueError('ZIP response central directory offset or size is invalid.')
+        elif cd_offset != self.cd_start or cd_size != self.cd_bytes:
+            raise ValueError('ZIP response central directory offset or size is invalid.')
+        if offset != cd_offset + cd_size or offset + 22 + comment_len != self.total_size:
+            raise ValueError('ZIP response is incomplete or has trailing data.')
+        if self.mime in OOXML_REQUIRED:
+            for required in ('[content_types].xml',) + OOXML_REQUIRED[self.mime]:
+                if required not in self.files:
+                    raise ValueError('OOXML response is missing required document parts.')
+        self.comment_left = comment_len
+        if comment_len:
+            self.state = 'comment'
+        else:
+            self.state = 'done'
+            self.done = True
+
+    def _data(self):
+        entry = self.entry
+        if not self.buf:
+            return False
+        count = min(len(self.buf), entry['left'], 65536)
+        chunk = self._take(count)
+        entry['left'] -= count
+        if entry['method'] == 0:
+            self._count_output(entry, chunk)
+        else:
+            if entry['inflater'] is None:
+                entry['inflater'] = zlib.decompressobj(-15)
+            allowed = min(
+                entry['usize'] - entry['done_size'],
+                ZIP_MAX_TOTAL_UNCOMPRESSED - self.actual_uncompressed,
+            )
+            try:
+                out = entry['inflater'].decompress(chunk, allowed + 1)
+            except zlib.error:
+                raise ValueError('ZIP response has corrupt compressed data.')
+            if len(out) > allowed:
+                raise ValueError('ZIP response entry exceeds its declared size.')
+            self._count_output(entry, out)
+            if entry['inflater'].unconsumed_tail:
+                raise ValueError('ZIP response has corrupt compressed data.')
+        if entry['left'] == 0:
+            self._finish_entry(entry)
+            self.entry = None
+            self.state = 'next'
+        return True
+
+    def _count_output(self, entry, output):
+        if not output:
+            return
+        entry['done_size'] += len(output)
+        if entry['done_size'] > entry['usize']:
+            raise ValueError('ZIP response entry exceeds its declared size.')
+        self.actual_uncompressed += len(output)
+        if self.actual_uncompressed > ZIP_MAX_TOTAL_UNCOMPRESSED:
+            raise ValueError('ZIP response expands beyond the allowed size.')
+        entry['done_crc'] = zlib.crc32(output, entry['done_crc'])
+
+    def _finish_entry(self, entry):
+        if entry['method'] == 8:
+            if entry['inflater'] is None:
+                raise ValueError('ZIP response has corrupt compressed data.')
+            try:
+                tail = entry['inflater'].flush()
+            except zlib.error:
+                raise ValueError('ZIP response has corrupt compressed data.')
+            self._count_output(entry, tail)
+            if not entry['inflater'].eof or entry['inflater'].unused_data:
+                raise ValueError('ZIP response compressed size does not match its data.')
+        if entry['done_size'] != entry['usize'] or (entry['done_crc'] & 0xffffffff) != entry['crc']:
+            raise ValueError('ZIP response entry size or checksum does not match its data.')
+
+
 def signature(data):
     if data.startswith(b'\xff\xd8\xff'):return 'jpeg'
     if data.startswith(b'\x89PNG\r\n\x1a\n'):return 'png'
@@ -377,3 +688,14 @@ def text_stream_verifier(prefix, mime='text/plain'):
             except ValueError:raise ValueError('JSON response is not valid JSON.')
         elif csv_check:csv_check.feed(text, final=final)
     return check
+
+
+def stream_verifier(prefix, mime, total_size):
+    """Continue whole-stream checks for text types and ZIP/OOXML containers."""
+    if mime in TEXT_MIMES:
+        return text_stream_verifier(prefix, mime)
+    if mime in ZIP_MIMES:
+        check = ZIPStreamVerifier(mime, total_size)
+        check.feed(prefix)
+        return check.feed
+    return None

@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.staticfiles import StaticFiles
 from quotas import SharedQuota, QuotaExceeded
-from content import SUPPORTED_MIMES, DANGEROUS_EXTENSIONS, TEXT_MIMES, verify_prefix, text_stream_verifier
+from content import SUPPORTED_MIMES, DANGEROUS_EXTENSIONS, TEXT_MIMES, verify_prefix, stream_verifier
 from identity import trusted_networks, client_key
 
 ROOT=Path(__file__).parent/'web'
@@ -216,7 +216,8 @@ def file(data:FileInput,request:Request):
             (data.expected_size is not None and data.expected_size!=meta['size'])):
             c.close()
             raise HTTPException(409,'The file changed since inspection. Inspect the link again.')
-        check_text=None
+        check_stream=None
+        hold_tail=meta['mime'] in TEXT_MIMES
         try:
             prefix=b''
             target=min(512,meta['size'])
@@ -228,11 +229,11 @@ def file(data:FileInput,request:Request):
                 prefix+=chunk
             try:
                 verify_prefix(meta['mime'],prefix,len(prefix)==meta['size'])
-                check_text=text_stream_verifier(prefix,meta['mime']) if meta['mime'] in TEXT_MIMES else None
-                if check_text and len(prefix)==meta['size']:
-                    # A complete text file is finalized before any headers are sent.
-                    check_text(b'',final=True)
-                    check_text=None
+                check_stream=stream_verifier(prefix,meta['mime'],meta['size'])
+                if check_stream and len(prefix)==meta['size']:
+                    # A complete text or ZIP/OOXML file is finalized before headers are sent.
+                    check_stream(b'',final=True)
+                    check_stream=None
             except ValueError as error:raise HTTPException(422,str(error))
             guarded(lambda:quotas.reserve_bytes(token,peer_of(request),meta['size']))
         except TimeoutError:c.close();raise HTTPException(504,'Source request timed out.')
@@ -252,17 +253,17 @@ def file(data:FileInput,request:Request):
                 chunk=r.read1(min(65536,left))
                 if time.monotonic()>=deadline:raise TimeoutError('Transfer deadline exceeded')
                 if not chunk:raise IOError('Incomplete source transfer')
-                if check_text:
-                    try:check_text(chunk)
+                if check_stream:
+                    try:check_stream(chunk)
                     except ValueError as error:raise IOError(str(error))
                 left-=len(chunk)
-                if check_text:
+                if check_stream and hold_tail:
                     # Hold the final bytes until UTF-8 validation finishes so a truncated tail is a broken transfer.
                     held+=chunk
                     if len(held)>4:yield held[:-4];held=held[-4:]
                 else:yield chunk
-            if check_text:
-                try:check_text(b'',final=True)
+            if check_stream:
+                try:check_stream(b'',final=True)
                 except ValueError as error:raise IOError(str(error))
                 if held:yield held
         finally:c.close();release(token)
