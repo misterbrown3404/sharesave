@@ -207,8 +207,41 @@ class ObservabilityApiTests(unittest.TestCase):
         self.assertEqual(result.headers['x-content-type-options'], 'nosniff')
         self.assertEqual(result.headers['x-frame-options'], 'DENY')
         self.assertIn("default-src 'self'", result.headers['content-security-policy'])
+        self.assertEqual(result.headers['strict-transport-security'], 'max-age=31536000')
+        self.assertEqual(result.headers['cross-origin-opener-policy'], 'same-origin')
+        self.assertEqual(result.headers['cross-origin-resource-policy'], 'same-origin')
+        self.assertEqual(result.headers['x-permitted-cross-domain-policies'], 'none')
+        self.assertIn('payment=()', result.headers['permissions-policy'])
+        self.assertIn('usb=()', result.headers['permissions-policy'])
         self.assertEqual(self.quota_events(), 0)
         self.assertNotIn(self.tempdir.name, result.text)
+
+    def test_request_body_limit_is_enforced_with_security_headers(self):
+        client = self.client()
+        payload=json.dumps({'url':'http://127.0.0.1/private'}).encode()
+        exact=b' '*(server.MAX_REQUEST_BODY-len(payload))+payload
+        accepted=client.post('/api/resolve',content=exact,headers={'Content-Type':'application/json'})
+        self.assertEqual(accepted.status_code,400,accepted.text)
+        self.assertEqual(accepted.headers['strict-transport-security'],'max-age=31536000')
+
+        oversized=b' '+exact
+        rejected=client.post('/api/resolve',content=oversized,headers={'Content-Type':'application/json'})
+        self.assertEqual(rejected.status_code,413,rejected.text)
+        self.assertEqual(rejected.json()['error']['code'],'request_too_large')
+        self.assertEqual(rejected.headers['cache-control'],'no-store')
+        self.assertEqual(rejected.headers['x-content-type-options'],'nosniff')
+        self.assertEqual(rejected.headers['strict-transport-security'],'max-age=31536000')
+        self.assertEqual(rejected.headers['cross-origin-opener-policy'],'same-origin')
+        self.assertEqual(rejected.headers['cache-control'],'no-store')
+
+        events=self.quota_events()
+        def chunks():
+            yield b'x'*40000
+            yield b'y'*40000
+        streamed=client.post('/api/resolve',content=chunks(),headers={'Content-Type':'application/json'})
+        self.assertEqual(streamed.status_code,413,streamed.text)
+        self.assertEqual(streamed.json()['error']['code'],'request_too_large')
+        self.assertEqual(self.quota_events(),events)
 
     def test_healthz_degrades_on_store_or_staging_failure(self):
         client = self.client()

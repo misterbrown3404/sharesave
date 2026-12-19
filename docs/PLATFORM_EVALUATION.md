@@ -240,7 +240,10 @@ explicit light/dark theme support with the `/theme.js` toggle was added. Commit 
 every Shortcut, ShareSave reports only `file_staged_unverified_save`; physical
 iPhone installation, permission prompts, Share Sheet behavior, polling timing,
 Photos/Files saving, notifications and expiration/network cases remain
-unverified.
+unverified by ShareSave. The operator reported on 19 December 2026 that
+physical iPhone/Android and browser save flows worked on the live deployment;
+that is operator-reported and not repository-captured device evidence, and the
+detailed edge cases remain unverified.
 
 ### Merged FFmpeg video+audio live check (18 December 2026)
 

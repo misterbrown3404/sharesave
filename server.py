@@ -18,6 +18,7 @@ import resolver, ytdlp, shortcuts, observability
 
 ROOT=Path(__file__).parent/'web'
 LIMIT=32*1024*1024
+MAX_REQUEST_BODY=64*1024
 DEADLINE=45
 SOCKET_TIMEOUT=12
 DNS_WORKERS=4
@@ -34,7 +35,45 @@ TRUSTED_CLIENT_HEADER=os.environ.get('SHARESAVE_TRUSTED_CLIENT_HEADER','').strip
 dns_slots=threading.BoundedSemaphore(DNS_WORKERS)
 dns_pool=ThreadPoolExecutor(max_workers=DNS_WORKERS,thread_name_prefix='sharesave-dns')
 metrics=observability.Metrics()
+
+class RequestBodyLimit:
+    def __init__(self, app, max_bytes=MAX_REQUEST_BODY):
+        self.app=app;self.max_bytes=max_bytes
+    async def __call__(self, scope, receive, send):
+        if scope.get('type')!='http':
+            return await self.app(scope,receive,send)
+        for name,value in scope.get('headers') or []:
+            if name.lower()==b'content-length':
+                try:length=int(value)
+                except ValueError:length=None
+                if length is None or length>self.max_bytes:
+                    return await self.reject(send)
+        chunks=[];total=0
+        while True:
+            message=await receive()
+            if message.get('type')!='http.request':return
+            chunk=message.get('body',b'')
+            total+=len(chunk)
+            if total>self.max_bytes:return await self.reject(send)
+            chunks.append(chunk)
+            if not message.get('more_body',False):break
+        body=b''.join(chunks);replayed=False
+        async def replay():
+            nonlocal replayed
+            if not replayed:
+                replayed=True
+                return {'type':'http.request','body':body,'more_body':False}
+            return await receive()
+        await self.app(scope,replay,send)
+    async def reject(self, send):
+        body=json.dumps({'ok':False,'status':'failed','error':{'code':'request_too_large','message':'Request body exceeds the 64 KiB limit.'}}).encode()
+        await send({'type':'http.response.start','status':413,'headers':[
+            (b'content-type',b'application/json'),(b'content-length',str(len(body)).encode()),
+            (b'cache-control',b'no-store')]})
+        await send({'type':'http.response.body','body':body})
+
 app=FastAPI(title='ShareSave media resolver',docs_url=None,redoc_url=None)
+app.add_middleware(RequestBodyLimit,max_bytes=MAX_REQUEST_BODY)
 class Input(BaseModel):
     url: str=Field(min_length=8,max_length=4096)
 
@@ -884,7 +923,7 @@ async def headers(request,call_next):
         metrics.record_request(request.method,request.url.path,500,(time.perf_counter()-started)*1000)
         metrics.record_error('server_error')
         raise
-    response.headers['Referrer-Policy']='no-referrer';response.headers['X-Content-Type-Options']='nosniff';response.headers['X-Frame-Options']='DENY';response.headers['Permissions-Policy']='camera=(), microphone=(), geolocation=()';response.headers['Content-Security-Policy']="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    response.headers['Referrer-Policy']='no-referrer';response.headers['X-Content-Type-Options']='nosniff';response.headers['X-Frame-Options']='DENY';response.headers['Permissions-Policy']='camera=(), microphone=(), geolocation=(), payment=(), usb=()';response.headers['Content-Security-Policy']="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";response.headers['Strict-Transport-Security']='max-age=31536000';response.headers['Cross-Origin-Opener-Policy']='same-origin';response.headers['Cross-Origin-Resource-Policy']='same-origin';response.headers['X-Permitted-Cross-Domain-Policies']='none'
     path=request.url.path
     if path=='/ios' or path=='/healthz' or path.startswith('/api/shortcut') or path.startswith('/api/ios') or path.startswith('/api/ops'):
         response.headers.setdefault('Cache-Control','no-store')
