@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#141b18">
+<script src="/theme.js"></script>
 <meta name="referrer" content="no-referrer">
 <meta name="description" content="ShareSave — keep what matters, with fewer steps.">
 <link rel="manifest" href="/manifest.json">
@@ -23,6 +24,10 @@
     <a href="#setup" data-nav="setup">Get the app</a>
   </nav>
   <div class="header-actions">
+    <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark theme" title="Switch to dark theme">
+      <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+      <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M20.5 14.2A8.6 8.6 0 0 1 9.8 3.5 8.7 8.7 0 1 0 20.5 14.2Z"/></svg>
+    </button>
     <button class="dl-indicator" id="dl-indicator" type="button" aria-label="Downloads: no active downloads" aria-expanded="false" aria-controls="dl-panel" data-tone="idle">
       <svg class="dl-ring" viewBox="0 0 44 44" aria-hidden="true" focusable="false">
         <circle class="dl-ring-track" cx="22" cy="22" r="18"></circle>

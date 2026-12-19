@@ -4,6 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 PY="${PYTHON:-.venv/bin/python}"
 "$PY" -m py_compile server.py shortcuts.py observability.py quotas.py content.py identity.py resolver.py ytdlp.py
+node --check web/theme.js
 node --check web/app.js
 node --check web/download-core.js
 node --check web/settings.js

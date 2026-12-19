@@ -47,7 +47,7 @@
     if (ttl) extras.push(`temporary downloads expire after ${Math.round(ttl / 60)} min`);
     if (data.async_supported) extras.push('async polling supported');
     if (data.idempotency_key_supported) extras.push('idempotency keys supported');
-    if (status) status.textContent = `Install link configured${extras.length ? ` · ${extras.join(' · ')}` : ''}. Opens iCloud in the Shortcuts app; the currently published Shortcut is a web-share flow that opens ShareSave in the browser rather than the API recipe, so review every action before adding.`;
+    if (status) status.textContent = `Install link configured${extras.length ? ` · ${extras.join(' · ')}` : ''}. Opens iCloud in the Shortcuts app; the currently published Shortcut uses the API polling recipe to save to Photos or Files, so review every action before adding. ShareSave still cannot verify the final OS save.`;
   };
   if (install) {
     install.addEventListener('click', e => {

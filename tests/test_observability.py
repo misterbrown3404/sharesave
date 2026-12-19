@@ -32,6 +32,7 @@ class ObservabilityUnitTests(unittest.TestCase):
             '/api/ios/config': '/api/ios/config',
             '/api/ops/metrics': '/api/ops/metrics',
             '/app.js': '/static',
+            '/theme.js': '/static',
             '/ios.js': '/static',
             '/not-a-known/path/secret': '/other',
         }

@@ -922,19 +922,32 @@ class IosPageTests(unittest.TestCase):
         self.assertIn('progress', html)
         self.assertIn('Dynamic Island', html)
         self.assertIn('does not support Dynamic Island', html)
-        self.assertIn('five-action web-share Shortcut', html)
-        self.assertIn('/share?url=', html)
-        self.assertIn('does not call the API recipe', html)
-        self.assertIn('no CLI or API to publish a Shortcut', html)
+        self.assertIn('61-action API-recipe Shortcut', html)
+        self.assertIn('published record’s <code>shortcut</code> asset', html)
+        self.assertIn('async: true', html)
+        self.assertIn('resolution: best', html)
+        self.assertIn('format: auto', html)
+        self.assertIn('30 status polls', html)
         self.assertIn('Save to Photo Album', html)
         self.assertIn('Save File', html)
-        self.assertIn('showSaveFilePicker', client.get('/app.js').text)
-        self.assertIn('web-share flow', client.get('/app.js').text)
-        self.assertIn('sharesave-shell-v8', client.get('/sw.js').text)
-        self.assertNotIn('sharesave-shell-v7', client.get('/sw.js').text)
-        shell = client.get('/sw.js').text
-        for module in ('/download-core.js', '/settings.js'):
-            self.assertIn(module, shell)
+        self.assertIn('previous published link', html)
+        self.assertNotIn('does not call the API recipe', html)
+        self.assertIn('no CLI or API to publish a Shortcut', html)
+        self.assertIn('data-theme-toggle', html)
+        self.assertIn('theme-icon-sun', html)
+        self.assertIn('theme-icon-moon', html)
+        self.assertIn('src="/theme.js"', html)
+        self.assertLess(html.index('src="/theme.js"'), html.index('href="/style.css"'))
+        app_js = client.get('/app.js').text
+        self.assertIn('showSaveFilePicker', app_js)
+        self.assertIn('asynchronous API recipe', app_js)
+        self.assertNotIn('web-share flow', app_js)
+        shell_js = client.get('/sw.js').text
+        self.assertIn('sharesave-shell-v9', shell_js)
+        self.assertNotIn('sharesave-shell-v8', shell_js)
+        self.assertIn('/theme.js', shell_js)
+        for module in ('/theme.js', '/download-core.js', '/settings.js'):
+            self.assertIn(module, shell_js)
             self.assertEqual(client.get(module).status_code, 200)
         self.assertIn("default-src 'self'", page.headers['content-security-policy'])
         self.assertEqual(page.headers['x-frame-options'], 'DENY')
@@ -944,20 +957,43 @@ class IosPageTests(unittest.TestCase):
         css = client.get('/ios.css')
         self.assertEqual(css.status_code, 200)
         self.assertIn('prefers-reduced-motion:reduce', css.text)
+        self.assertIn('html[data-theme="dark"] .ios-hero', css.text)
+        self.assertIn('html[data-theme="dark"] .ios-callout', css.text)
         js = client.get('/ios.js')
         self.assertEqual(js.status_code, 200)
         self.assertIn('/api/ios/config', js.text)
         self.assertIn('/api/shortcut/download', js.text)
-        self.assertIn('web-share flow', js.text)
+        self.assertIn('API polling recipe', js.text)
+        self.assertNotIn('web-share flow', js.text)
         self.assertIn('navigator.userAgent', js.text)
         self.assertIn('iphone', js.text)
+
+        theme_js = client.get('/theme.js')
+        self.assertEqual(theme_js.status_code, 200)
+        for marker in ('ss-theme', 'prefers-color-scheme: dark', 'localStorage', 'DOMContentLoaded', '[data-theme-toggle]', "addEventListener('storage'"):
+            self.assertIn(marker, theme_js.text)
+        style = client.get('/style.css')
+        self.assertEqual(style.status_code, 200)
+        self.assertIn('html[data-theme="dark"]{color-scheme:dark', style.text)
+        self.assertIn('html[data-theme="dark"] .theme-toggle .theme-icon-sun{display:none}', style.text)
+        self.assertIn('html[data-theme="dark"] .theme-toggle .theme-icon-moon{display:block}', style.text)
+        for selector in ('.formatbox label', '.paste', '.ios-callout'):
+            if selector == '.ios-callout':
+                self.assertIn(selector, css.text)
+            else:
+                self.assertIn('html[data-theme="dark"] ' + selector, style.text)
 
         index = client.get('/')
         self.assertEqual(index.status_code, 200)
         self.assertIn('href="/ios"', index.text)
+        self.assertIn('data-theme-toggle', index.text)
+        self.assertIn('theme-icon-sun', index.text)
+        self.assertIn('theme-icon-moon', index.text)
+        self.assertIn('src="/theme.js"', index.text)
+        self.assertLess(index.text.index('src="/theme.js"'), index.text.index('href="/style.css"'))
         shell = client.get('/sw.js')
         self.assertEqual(shell.status_code, 200)
-        for asset in ("'/ios'", "'/ios.css'", "'/ios.js'"):
+        for asset in ("'/ios'", "'/ios.css'", "'/ios.js'", "'/theme.js'"):
             self.assertIn(asset, shell.text)
 
     def test_deploy_manifests_include_shortcuts_module(self):
@@ -967,7 +1003,7 @@ class IosPageTests(unittest.TestCase):
             self.assertIn('shortcuts.py', text, name)
         dockerignore = (root / '.dockerignore').read_text()
         self.assertIn('!shortcuts.py', dockerignore)
-        for asset in ('web/ios.html', 'web/ios.css', 'web/ios.js'):
+        for asset in ('web/ios.html', 'web/ios.css', 'web/ios.js', 'web/theme.js'):
             self.assertTrue((root / asset).is_file(), asset)
 
 

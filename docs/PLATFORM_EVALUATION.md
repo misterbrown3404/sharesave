@@ -136,10 +136,11 @@ peer-bound download link; it never claims iOS completed a Photos/Files save.
 The `/ios` page documents the exact Shortcut actions and optional `async: true`
 polling. `SHARESAVE_IOS_SHORTCUT_URL` is unset by default; the install button
 remains disabled until an operator configures a validated iCloud Shortcut link.
-On 18 December 2026 the operator supplied the published link
+On 18 December 2026 the operator supplied the link
 `https://www.icloud.com/shortcuts/19159c5c8b31413f92605b40b3f31967` for the Railway
-private test (recorded below); physical-iPhone testing and the final OS save
-remain unverified.
+private test; on 19 December 2026 the operator updated it to
+`https://www.icloud.com/shortcuts/6949aa099905487c8ab51a4d934108c9` (both
+recorded below). Physical-iPhone testing and the final OS save remain unverified.
 
 The Railway test deployment (commit `84ef723`, deployment
 `966068c9-d331-4aa0-9475-c6ef0058c02e` observed `SUCCESS`) was checked live on
@@ -205,6 +206,38 @@ replacement requires the operator's Apple ID and Shortcuts app (no CLI/API
 publish or overwrite of the existing iCloud link ID). `/ios`, `/ios.js`, Setup
 copy and docs were corrected to state this; service worker cache bumped to
 `sharesave-shell-v8`. No physical-iPhone test was performed.
+
+### Updated operator iCloud link inspection (19 December 2026)
+
+The operator supplied the updated published Shortcut link
+`https://www.icloud.com/shortcuts/6949aa099905487c8ab51a4d934108c9` and Railway
+variable `SHARESAVE_IOS_SHORTCUT_URL` was updated to it. Its iCloud public
+record endpoint
+`https://www.icloud.com/shortcuts/api/records/6949aa099905487c8ab51a4d934108c9`
+returned record JSON with `fields.name: "ShareSave"` and
+`signingStatus: APPROVED`. The record's `shortcut` asset is a 7,709-byte binary
+plist (the `signedShortcut` blob is 25,985 bytes, `AEA1` header). Decoding the
+asset showed 61 actions implementing the asynchronous API recipe:
+
+1. `Detect Link` on the Share Sheet extension input and take the first item,
+   with an empty-input guard notification.
+2. `POST https://sharesave-production.up.railway.app/api/shortcut/download`
+   with JSON `url`, `async: true`, `resolution: "best"` and `format: "auto"`.
+3. Poll job status up to 30 times with a 2-second delay.
+4. GET the single-use `download_url`.
+5. If `save_to == "photos"`, use `savetocameraroll` (Save to Photo Album); if
+   `save_to == "files"`, use `documentpicker.save` with
+   `AskWhereToSave = true` (Save File); then show a success notification.
+6. On API failure/timeout, show honest failure/timeout notifications.
+
+This replaces the previous link's five-action web-share flow and matches the
+`/ios` API recipe. `/ios`, `/ios.js`, Setup copy, tests and docs were updated
+with this disclosure; `web/sw.js` cache was bumped to `sharesave-shell-v9` and
+explicit light/dark theme support with the `/theme.js` toggle was added. As with
+every Shortcut, ShareSave reports only `file_staged_unverified_save`; physical
+iPhone installation, permission prompts, Share Sheet behavior, polling timing,
+Photos/Files saving, notifications and expiration/network cases remain
+unverified.
 
 ### Merged FFmpeg video+audio live check (18 December 2026)
 

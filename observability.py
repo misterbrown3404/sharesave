@@ -26,7 +26,7 @@ EXACT_ROUTES = {
     '/api/ops/metrics': '/api/ops/metrics',
 }
 STATIC_PATHS = frozenset({
-    '/app.js', '/style.css', '/sw.js', '/manifest.json', '/icon.svg',
+    '/app.js', '/theme.js', '/style.css', '/sw.js', '/manifest.json', '/icon.svg',
     '/icon-192.png', '/icon-512.png', '/ios.css', '/ios.js',
 })
 ROUTE_PREFIXES = (
