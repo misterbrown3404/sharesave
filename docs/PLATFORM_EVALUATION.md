@@ -233,7 +233,10 @@ asset showed 61 actions implementing the asynchronous API recipe:
 This replaces the previous link's five-action web-share flow and matches the
 `/ios` API recipe. `/ios`, `/ios.js`, Setup copy, tests and docs were updated
 with this disclosure; `web/sw.js` cache was bumped to `sharesave-shell-v9` and
-explicit light/dark theme support with the `/theme.js` toggle was added. As with
+explicit light/dark theme support with the `/theme.js` toggle was added. Commit `300ffb5` was pushed and Railway deployment
+`21c02d57-a8c8-4a6f-8494-b0c9c540f043` observed `SUCCESS`; live
+`GET /api/ios/config` returned `configured:true` with this exact link, and
+`/ios` served the updated theme toggle and 61-action recipe disclosure. As with
 every Shortcut, ShareSave reports only `file_staged_unverified_save`; physical
 iPhone installation, permission prompts, Share Sheet behavior, polling timing,
 Photos/Files saving, notifications and expiration/network cases remain
