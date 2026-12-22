@@ -46,6 +46,17 @@ The Railway deployment has no nftables host egress boundary or Caddy proxy; it
 uses Railway's managed TLS edge, app-layer URL/DNS/TLS validation and the
 yt-dlp loopback proxy. These results do not change the public-release gates.
 
+### Operator-reported Facebook Shortcut result (22 December 2026)
+
+On 22 December 2026 the operator reported that a Facebook download through the
+published iPhone Shortcut works. The exact Facebook URL, device, job/status
+response and final Photos/Files save were not captured, so this is
+operator-reported evidence and not a repository-captured probe or support
+guarantee. It does not show that the specific `/share/r/` URL that returned
+HTTP 422 `extraction_failed` from the Railway egress on 21 December now
+succeeds; see `docs/SHORTCUT_SOCIAL_FAILURES.md` for the dated investigation.
+Instagram remains unresolved in this environment.
+
 ## Mastodon adapter live checks (18 December 2026)
 
 Point-in-time checks of `/api/mastodon` and `/api/resolve` on the Railway
@@ -161,9 +172,11 @@ burst hit 429. Structured 400 `invalid_url` and 422 `invalid_request` responses,
 verified. This does not add platform coverage, does not verify the final
 Photos/Files save and is not a physical-iPhone test. Platform support/error
 behavior for Facebook, Instagram, Streamable, SoundCloud and other sources
-remains exactly as recorded above; Shortcut requests receive the same honest
-JSON errors (for example `extraction_failed`, `login_required` or `unavailable`)
-when extraction fails. Staged-file/expiry cleanup is covered by deterministic
+remains as recorded in the dated probes above (the later 22 December
+operator-reported Facebook Shortcut note is separate and not a probe); Shortcut
+requests receive the same honest JSON errors (for example `extraction_failed`,
+`login_required` or `unavailable`) when extraction fails. Staged-file/expiry
+cleanup is covered by deterministic
 store tests; live expiry timing and volume persistence across redeploys were not
 directly observed.
 
