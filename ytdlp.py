@@ -152,6 +152,8 @@ class LocalEgressProxy:
 
     def _handle(self, client):
         upstream = None
+        host = ''
+        stage = 'request'
         try:
             data = b''
             while b'\r\n\r\n' not in data:
@@ -189,22 +191,25 @@ class LocalEgressProxy:
             if self.stop_event.is_set() or time.monotonic() >= self.deadline:
                 self._respond(client, 'HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
                 return
+            stage = 'resolve'
             try:
                 ip = self.resolve_public(host, self.deadline)
                 address = ipaddress.ip_address(ip)
                 if not address.is_global or address.is_multicast:
                     raise ValueError('non-public address')
-            except Exception:
+            except Exception as exc:
+                print('egress_proxy_error stage=' + stage + ' host=' + host + ' exc=' + type(exc).__name__ + ' errno=' + str(getattr(exc, 'errno', '')), file=sys.stderr, flush=True)
                 self._respond(client, 'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
                 return
+            stage = 'connect'
             upstream = socket.create_connection((str(address), 443), timeout=min(10.0, self._remaining()))
             upstream.settimeout(min(10.0, self._remaining()))
             with self.lock:
                 self.active.add(upstream)
             client.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
             self._relay(client, upstream)
-        except (OSError, TimeoutError, ValueError):
-            pass
+        except (OSError, TimeoutError, ValueError) as exc:
+            print('egress_proxy_error stage=' + stage + ' host=' + host + ' exc=' + type(exc).__name__ + ' errno=' + str(getattr(exc, 'errno', '')), file=sys.stderr, flush=True)
         finally:
             if upstream is not None:
                 with self.lock:
@@ -362,7 +367,7 @@ def metadata(url, deadline, resolve_public, ytdlp_bin=None, platform=None):
     try:
         proxy_url = proxy.start()
         args = _base_command(ytdlp_bin, proxy_url, deadline, tempdir)
-        args += ['--verbose', '--skip-download', '--dump-single-json', '--', url]
+        args += ['--skip-download', '--dump-single-json', '--', url]
         env = _proxy_env(proxy_url)
         env.update({'HOME': homedir, 'TMPDIR': homedir})
         code, stdout, stderr = run_bounded(args, deadline, cwd=tempdir, env_extra=env)
@@ -371,7 +376,7 @@ def metadata(url, deadline, resolve_public, ytdlp_bin=None, platform=None):
         if code != 0:
             detail = stderr.decode('utf-8', 'replace')
             detail = re.sub(r'https?://\S+', '<url>', detail)
-            detail = re.sub(r'\s+', ' ', detail).strip()[-2500:]
+            detail = re.sub(r'\s+', ' ', detail).strip()[:800]
             print('extractor_failure_stderr=' + detail, file=sys.stderr, flush=True)
             raise classify_extractor_error(stderr.decode('utf-8', 'replace'))
         try:
