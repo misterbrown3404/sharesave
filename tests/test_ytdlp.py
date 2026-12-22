@@ -336,6 +336,112 @@ class MetadataTests(TemporaryDirectory):
         self.assertFalse(os.path.exists(created[0]))
 
 
+class FacebookShareTests(TemporaryDirectory):
+    def payload(self):
+        return {
+            'title': 'A Facebook clip',
+            'uploader': 'Someone',
+            'duration': 12,
+            'formats': [{
+                'format_id': 'hd', 'ext': 'mp4', 'url': 'https://cdn.example.com/hd',
+                'protocol': 'https', 'vcodec': None, 'acodec': None, 'quality': -2,
+            }],
+        }
+
+    def test_identifies_only_facebook_share_video_urls(self):
+        for url in (
+            'https://www.facebook.com/share/v/abc/',
+            'https://web.facebook.com/share/r/abc/?mibextid=wwXIfr',
+            'https://m.facebook.com/share/v/abc',
+        ):
+            with self.subTest(url=url):
+                self.assertTrue(ytdlp._is_facebook_share_url(url))
+        for url in (
+            'http://www.facebook.com/share/v/abc/',
+            'https://www.facebook.com/reel/123/',
+            'https://www.facebook.com/share/p/abc/',
+            'https://www.facebook.com/share/v/abc/extra',
+            'https://notfacebook.com/share/v/abc/',
+            'https://user:pass@www.facebook.com/share/v/abc/',
+            'https://www.facebook.com:8443/share/v/abc/',
+            'https://www.facebook.com/share/v/abc/#fragment',
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(ytdlp._is_facebook_share_url(url))
+
+    def test_extracts_canonical_metadata_with_entities_and_attribute_order(self):
+        body = (
+            '<META CONTENT="https://www.facebook.com/Mattybnks/posts/x/1/?a=1&amp;b=2" '
+            'PROPERTY="og:url">'
+        )
+        self.assertEqual(
+            ytdlp._facebook_share_canonical(body),
+            'https://www.facebook.com/Mattybnks/posts/x/1/?a=1&b=2',
+        )
+        body = '<link href="https://web.facebook.com/reel/123/" rel="canonical">'
+        self.assertEqual(ytdlp._facebook_share_canonical(body), 'https://web.facebook.com/reel/123/')
+
+    def test_rejects_unsafe_or_unsupported_canonical_targets(self):
+        bodies = (
+            '<meta property="og:url" content="https://evil.example/posts/x/1/">',
+            '<meta property="og:url" content="http://www.facebook.com/posts/x/1/">',
+            '<meta property="og:url" content="https://user:pass@www.facebook.com/posts/x/1/">',
+            '<meta property="og:url" content="https://www.facebook.com:8443/posts/x/1/">',
+            '<meta property="og:url" content="https://www.facebook.com/login/?next=x">',
+            '<meta property="og:url" content="https://www.facebook.com/share/v/abc/">',
+            '<meta property="og:url" content="https://www.facebook.com/Mattybnks/posts/">',
+            '<meta property="og:url" content="https://www.facebook.com/Mattybnks/posts/x/1/#frag">',
+            '<meta property="og:url" content="https://www.facebook.com/Mattybnks/posts/x/'
+            + ('a' * 2100) + '/">',
+            '<meta property="og:url" content="">',
+        )
+        for body in bodies:
+            with self.subTest(body=body[:100]):
+                self.assertIsNone(ytdlp._facebook_share_canonical(body))
+
+    def test_fallback_uses_canonical_post_page(self):
+        payload = json.dumps(self.payload())
+        script = make_script(self.temp.name, 'yt-dlp-share', (
+            'import sys\n'
+            'url = sys.argv[-1]\n'
+            'if "/posts/" not in url:\n'
+            '    sys.stderr.write("ERROR: Unsupported URL")\n'
+            '    sys.exit(1)\n'
+            'sys.stdout.write(' + repr(payload) + ')\n'
+        ))
+        page = '<meta property="og:url" content="https://www.facebook.com/Mattybnks/posts/x/1/">'
+        with patch.object(ytdlp, 'find_ffmpeg', return_value=None), \
+                patch.object(ytdlp, '_fetch_facebook_share_page', return_value=page) as fetch:
+            result = ytdlp.metadata(
+                'https://www.facebook.com/share/v/abc/', time.monotonic() + 5,
+                lambda host, deadline: '93.184.216.34', ytdlp_bin=script)
+        self.assertEqual(result['platform'], 'facebook')
+        self.assertEqual([item['id'] for item in result['formats']], ['hd'])
+        self.assertEqual(fetch.call_count, 1)
+
+    def test_fallback_keeps_original_error_without_canonical_metadata(self):
+        script = make_script(self.temp.name, 'yt-dlp-share-fail', (
+            'import sys\nsys.stderr.write("ERROR: Unsupported URL")\nsys.exit(1)\n'
+        ))
+        with patch.object(ytdlp, '_fetch_facebook_share_page', return_value='<html>login</html>'):
+            with self.assertRaises(resolver.ExtractionError) as ctx:
+                ytdlp.metadata(
+                    'https://www.facebook.com/share/v/abc/', time.monotonic() + 5,
+                    lambda host, deadline: '93.184.216.34', ytdlp_bin=script)
+        self.assertEqual(ctx.exception.code, 'unsupported_source')
+
+    def test_fallback_does_not_run_for_non_share_urls(self):
+        script = make_script(self.temp.name, 'yt-dlp-plain-fail', (
+            'import sys\nsys.stderr.write("ERROR: Unsupported URL")\nsys.exit(1)\n'
+        ))
+        with patch.object(ytdlp, '_fetch_facebook_share_page', side_effect=AssertionError('unexpected fetch')):
+            with self.assertRaises(resolver.ExtractionError) as ctx:
+                ytdlp.metadata(
+                    'https://example.com/video', time.monotonic() + 5,
+                    lambda host, deadline: '93.184.216.34', ytdlp_bin=script)
+        self.assertEqual(ctx.exception.code, 'unsupported_source')
+
+
 class DownloadTests(TemporaryDirectory):
     def test_download_success(self):
         script = write_file_script(self.temp.name, {'download.mp4': b'media-bytes'})
