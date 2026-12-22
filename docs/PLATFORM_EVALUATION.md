@@ -55,7 +55,37 @@ operator-reported evidence and not a repository-captured probe or support
 guarantee. It does not show that the specific `/share/r/` URL that returned
 HTTP 422 `extraction_failed` from the Railway egress on 21 December now
 succeeds; see `docs/SHORTCUT_SOCIAL_FAILURES.md` for the dated investigation.
-Instagram remains unresolved in this environment.
+The operator note is separate from the API-level verification below.
+
+### 22 December 2026 follow-up: dual-stack DNS fix and live verification
+
+Railway extraction failed for dual-stack Facebook/Instagram hosts because
+`_validated_public_host()` validated all A/AAAA answers then pinned
+`sorted(ips)[0]`. Lexicographic sorting selected IPv6; the Railway container
+has no IPv6 route, so `LocalEgressProxy` failed at `connect` with
+`OSError errno=101` (`ENETUNREACH`), surfaced as HTTP 422 `extraction_failed`.
+Local DNS returned IPv4 only. Commit `b87295e` now prefers a validated public
+IPv4 answer when both families exist (IPv6-only hosts still use IPv6 and any
+non-public answer still rejects the host), removes temporary URL-redacted
+diagnostics, and adds a regression test; deployment
+`0cddd7e7-a293-473d-b570-ccfedd8babf8` observed `SUCCESS`.
+
+Point-in-time live results at `https://sharesave-production.up.railway.app`
+from 22 December 2026:
+
+| Source | Probe URL | `/api/resolve` | Download / Shortcut |
+| --- | --- | --- | --- |
+| Facebook | `https://www.facebook.com/share/v/1CdQAXvWpV/?mibextid=wwXIfr` | HTTP 200 `media`, 11 formats (`hd`/`sd` MP4, merged video+audio, M4A), duration 91 s | `/api/file` `format_id:"hd"` returned 10,123,669 bytes `video/mp4` (`ftypisom` MP4) in 7.6 s; async `/api/shortcut/download` reached `ready` (`format_id:"hd"`, `save_to:"photos"`, `verification:"file_staged_unverified_save"`), served the file once, reuse returned 410. |
+| Instagram | `https://www.instagram.com/reel/DhFz9iDTOdu/?dmpr=YmJvbTl1bHMxc3R2` | HTTP 200 `media`, title “Video by javascriptmastery”, formats 1–3, merged 1080×1920/720×1280/540×960/360×640, M4A audio, `ffmpeg:true` | `/api/file` `format_id:"3"` returned 3,049,295 bytes `video/mp4` (`ftypisom` MP4) in 6.3 s. |
+| Facebook | `https://www.facebook.com/share/v/1F81jU6vXQ/?mibextid=wwXIfr` | HTTP 200 `media`, 11 formats | Not downloaded in this follow-up. |
+| Instagram | `https://www.instagram.com/reel/DhM-dSls9z2/?fqnt=NnQ4Nm02Y2ZpNzcz` | HTTP 200 `media`, 8 formats | Not downloaded in this follow-up. |
+| Facebook | `https://www.facebook.com/share/r/1AAvSd9UC1/?mibextid=wwXIfr` | HTTP 422 `unsupported_source` live; local yt-dlp 2025.10.14 still extracts 3 choices | Not offered live; link-variant/deployment mismatch remains open. |
+
+Temporary downloaded files were inspected for `ftypisom` headers and removed;
+the server validated the extracted streams. These are point-in-time
+best-effort outcomes depending on URL form, egress and extractor updates, not
+platform guarantees, and ShareSave still cannot verify a final browser or
+iPhone Photos/Files save. Production gates remain open.
 
 ## Mastodon adapter live checks (18 December 2026)
 
