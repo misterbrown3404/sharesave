@@ -370,8 +370,30 @@ def metadata(url, deadline, resolve_public, ytdlp_bin=None, platform=None):
             raise ExtractionError('extractor_output_limit', 'The source returned too much metadata traffic.')
         if code != 0:
             raw = stderr.decode('utf-8', 'replace')
-            detail = re.sub(r'https?://\S+', '<url>', raw)
-            detail = re.sub(r'\s+', ' ', detail).strip()[:5000]
+            def safe_redirect(line):
+                if 'Following redirect to ' not in line:
+                    return line
+                try:
+                    target = line.split('Following redirect to ', 1)[1].strip()
+                    parsed = urlsplit(target)
+                    parts = [x for x in parsed.path.split('/') if x]
+                    first = parts[0] if parts else ''
+                    if first not in ('login', 'share', 'reel', 'watch', 'videos', 'video', 'plugins', 'privacy', 'cookie', 'flx'):
+                        first = '<segment>'
+                    keys = [x.split('=', 1)[0] for x in parsed.query.split('&') if x]
+                    safe_keys = ','.join(dict.fromkeys(keys))[:120]
+                    return (line.split('Following redirect to ', 1)[0] + 'Following redirect to ' +
+                            (parsed.hostname or '') + '/' + first + ('/...' if len(parts) > 1 else '') +
+                            ('?[' + safe_keys + ']' if safe_keys else ''))
+                except Exception:
+                    return 'Following redirect to <url>'
+            lines = []
+            for line in raw.splitlines():
+                if 'Following redirect to ' in line:
+                    lines.append(safe_redirect(line))
+                else:
+                    lines.append(re.sub(r'https?://\S+', '<url>', line))
+            detail = re.sub(r'\s+', ' ', ' | '.join(lines)).strip()[:5000]
             try:
                 version = subprocess.run([ytdlp_bin, '--version'], stdout=subprocess.PIPE,
                                          stderr=subprocess.DEVNULL, timeout=5).stdout.decode().strip()
