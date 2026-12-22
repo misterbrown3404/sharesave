@@ -10,6 +10,7 @@ loaded. FFmpeg is optional and only used for local merging/remuxing.
 import ipaddress
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -368,6 +369,14 @@ def metadata(url, deadline, resolve_public, ytdlp_bin=None, platform=None):
         if proxy.budget.exceeded:
             raise ExtractionError('extractor_output_limit', 'The source returned too much metadata traffic.')
         if code != 0:
+            detail = re.sub(r'https?://\S+', '<url>', stderr.decode('utf-8', 'replace'))
+            detail = re.sub(r'\s+', ' ', detail).strip()[:1200]
+            try:
+                version = subprocess.run([ytdlp_bin, '--version'], stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, timeout=5).stdout.decode().strip()
+            except Exception:
+                version = 'unknown'
+            print('extractor_version=' + version + ' stderr=' + detail, file=sys.stderr, flush=True)
             raise classify_extractor_error(stderr.decode('utf-8', 'replace'))
         try:
             data = json.loads(stdout.decode('utf-8'))
