@@ -96,6 +96,15 @@ class Tests(unittest.TestCase):
     def test_public_pin(self):
         with patch('server.socket.getaddrinfo',return_value=[(2,1,6,'',('93.184.216.34',443))]):
             self.assertEqual(server.destination('https://example.com/a%20b?q=1'),('example.com','93.184.216.34','/a%20b?q=1'))
+    def test_public_pin_prefers_ipv4_for_dual_stack(self):
+        answers=[(10,1,6,'',('2606:2800:220:1:248:1893:25c8:1946',443,0,0)),(2,1,6,'',('93.184.216.34',443))]
+        with patch('server.socket.getaddrinfo',return_value=answers):
+            self.assertEqual(server.destination('https://example.com/a'),('example.com','93.184.216.34','/a'))
+        with patch('server.socket.getaddrinfo',return_value=[answers[0]]):
+            self.assertEqual(server.destination('https://example.com/a'),('example.com','2606:2800:220:1:248:1893:25c8:1946','/a'))
+        mixed=answers+[(2,1,6,'',('10.0.0.7',443))]
+        with patch('server.socket.getaddrinfo',return_value=mixed):
+            with self.assertRaises(HTTPException):server.destination('https://example.com/a')
     def test_shell_and_share(self):
         c=TestClient(server.app);self.assertEqual(c.get('/').status_code,200);self.assertIn('ShareSave',c.get('/share?url=https://example.com/a').text);self.assertEqual(c.get('/manifest.json').json()['share_target']['action'],'/share')
     def test_transfer(self):

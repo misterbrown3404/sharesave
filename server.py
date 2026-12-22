@@ -148,7 +148,11 @@ def _validated_public_host(host,deadline):
     ips={r[4][0] for r in resolve_host(host,deadline)}
     if not ips or any(not ipaddress.ip_address(i).is_global or ipaddress.ip_address(i).is_multicast for i in ips):
         raise ValueError()
-    return host,sorted(ips)[0]
+    # Prefer IPv4 when a host publishes both families: IPv6 egress is unavailable in
+    # some container networks, and a single answer is pinned for the connection.
+    ipv4=sorted(i for i in ips if ipaddress.ip_address(i).version==4)
+    ipv6=sorted(i for i in ips if ipaddress.ip_address(i).version==6)
+    return host,(ipv4 or ipv6)[0]
 
 def resolve_public_proxy(host,deadline):
     return _validated_public_host(host,deadline)[1]
