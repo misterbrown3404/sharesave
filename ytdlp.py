@@ -489,6 +489,18 @@ def _fetch_facebook_share_page(url, proxy_url, deadline):
         return body.decode('utf-8', 'replace')
 
 
+def _canonical_facebook_share_url(url, proxy_url, deadline):
+    if not _is_facebook_share_url(url) or time.monotonic() >= deadline:
+        return None
+    try:
+        page = _fetch_facebook_share_page(url, proxy_url, deadline)
+    except (OSError, ValueError, UnicodeError, http.client.HTTPException):
+        return None
+    if not page:
+        return None
+    return _facebook_share_canonical(page)
+
+
 def metadata(url, deadline, resolve_public, ytdlp_bin=None, platform=None):
     ytdlp_bin = ytdlp_bin or find_ytdlp()
     if not ytdlp_bin:
@@ -511,13 +523,7 @@ def metadata(url, deadline, resolve_public, ytdlp_bin=None, platform=None):
         if code != 0:
             original_stderr = stderr.decode('utf-8', 'replace')
             if _is_facebook_share_url(url) and time.monotonic() < deadline:
-                canonical = None
-                try:
-                    page = _fetch_facebook_share_page(url, proxy_url, deadline)
-                    if page:
-                        canonical = _facebook_share_canonical(page)
-                except (OSError, ValueError, UnicodeError, http.client.HTTPException):
-                    canonical = None
+                canonical = _canonical_facebook_share_url(url, proxy_url, deadline)
                 if canonical and time.monotonic() < deadline:
                     args = _base_command(ytdlp_bin, proxy_url, deadline, tempdir)
                     args += ['--skip-download', '--dump-single-json', '--', canonical]
@@ -606,7 +612,33 @@ def download(url, selector, deadline, resolve_public, platform=None, ytdlp_bin=N
             text = stderr.decode('utf-8', 'replace')
             if 'max-filesize' in text.lower() or 'file is larger than' in text.lower():
                 raise ExtractionError('file_too_large', 'The media exceeds the 32 MiB limit.')
-            raise classify_extractor_error(text)
+            canonical = _canonical_facebook_share_url(url, proxy_url, deadline)
+            if canonical and time.monotonic() < deadline:
+                # Remove leftovers from the failed attempt before retrying once.
+                for entry in os.listdir(tempdir):
+                    target = os.path.join(tempdir, entry)
+                    if os.path.isdir(target):
+                        shutil.rmtree(target, ignore_errors=True)
+                    else:
+                        try:
+                            os.remove(target)
+                        except OSError:
+                            pass
+                code2, _stdout2, stderr2 = run_bounded(
+                    args[:-1] + [canonical], deadline, cwd=tempdir, env_extra=env)
+                if proxy.budget.exceeded:
+                    raise ExtractionError('file_too_large', 'The media exceeds the 32 MiB transfer limit.')
+                if code2 == 0:
+                    code = 0
+                else:
+                    text2 = stderr2.decode('utf-8', 'replace')
+                    if 'max-filesize' in text2.lower() or 'file is larger than' in text2.lower():
+                        raise ExtractionError('file_too_large', 'The media exceeds the 32 MiB limit.')
+                    candidate_error = classify_extractor_error(text2)
+                    if candidate_error.code not in ('unsupported_source', 'extraction_failed'):
+                        raise candidate_error
+            if code != 0:
+                raise classify_extractor_error(text)
         path, ext, size = _collect_download(tempdir)
         return {
             'path': str(path),

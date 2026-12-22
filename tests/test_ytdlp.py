@@ -463,6 +463,41 @@ class DownloadTests(TemporaryDirectory):
         self.assertEqual(item['tempdir'], created[0])
         self.assertEqual(Path(item['path']).read_bytes(), b'media-bytes')
 
+    def test_download_facebook_share_link_uses_canonical_post(self):
+        script = make_script(self.temp.name, 'yt-dlp-share-download', (
+            'import sys\n'
+            'url = sys.argv[-1]\n'
+            'if "/posts/" not in url:\n'
+            '    open("download.mp4", "wb").write(b"partial")\n'
+            '    sys.stderr.write("ERROR: Unsupported URL")\n'
+            '    sys.exit(1)\n'
+            'open("download.mp4", "wb").write(b"media-bytes")\n'
+        ))
+        page = '<meta property="og:url" content="https://www.facebook.com/Mattybnks/posts/x/1/">'
+        with patch.object(ytdlp, '_fetch_facebook_share_page', return_value=page) as fetch, \
+                patch.object(ytdlp, 'find_ffmpeg', return_value=None):
+            item = ytdlp.download(
+                'https://www.facebook.com/share/v/abc/', 'hd', time.monotonic() + 15,
+                lambda host, deadline: '93.184.216.34', ytdlp_bin=script)
+        self.addCleanup(lambda: os.path.exists(item['tempdir']) and __import__('shutil').rmtree(item['tempdir'], ignore_errors=True))
+        self.assertEqual(item['size'], len(b'media-bytes'))
+        self.assertEqual(item['name'], 'sharesave-facebook.mp4')
+        self.assertEqual(Path(item['path']).read_bytes(), b'media-bytes')
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(fetch.call_args[0][0], 'https://www.facebook.com/share/v/abc/')
+
+    def test_download_facebook_share_without_canonical_stays_failed(self):
+        script = make_script(self.temp.name, 'yt-dlp-share-download-fail', (
+            'import sys\nsys.stderr.write("ERROR: Unsupported URL")\nsys.exit(1)\n'
+        ))
+        with patch.object(ytdlp, '_fetch_facebook_share_page', return_value='<html>login</html>'), \
+                patch.object(ytdlp, 'find_ffmpeg', return_value=None):
+            with self.assertRaises(resolver.ExtractionError) as ctx:
+                ytdlp.download(
+                    'https://www.facebook.com/share/r/abc/', 'hd', time.monotonic() + 5,
+                    lambda host, deadline: '93.184.216.34', ytdlp_bin=script)
+        self.assertEqual(ctx.exception.code, 'unsupported_source')
+
     def test_download_requires_ffmpeg_for_merge_selector(self):
         called = []
         script = make_script(self.temp.name, 'yt-dlp', 'open("called", "w").write("x")\n')
