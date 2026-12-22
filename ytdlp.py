@@ -362,7 +362,7 @@ def metadata(url, deadline, resolve_public, ytdlp_bin=None, platform=None):
     try:
         proxy_url = proxy.start()
         args = _base_command(ytdlp_bin, proxy_url, deadline, tempdir)
-        args += ['--skip-download', '--dump-single-json', '--', url]
+        args += ['--verbose', '--skip-download', '--dump-single-json', '--', url]
         env = _proxy_env(proxy_url)
         env.update({'HOME': homedir, 'TMPDIR': homedir})
         code, stdout, stderr = run_bounded(args, deadline, cwd=tempdir, env_extra=env)
@@ -371,7 +371,7 @@ def metadata(url, deadline, resolve_public, ytdlp_bin=None, platform=None):
         if code != 0:
             detail = stderr.decode('utf-8', 'replace')
             detail = re.sub(r'https?://\S+', '<url>', detail)
-            detail = re.sub(r'\s+', ' ', detail).strip()[:800]
+            detail = re.sub(r'\s+', ' ', detail).strip()[-2500:]
             print('extractor_failure_stderr=' + detail, file=sys.stderr, flush=True)
             raise classify_extractor_error(stderr.decode('utf-8', 'replace'))
         try:
