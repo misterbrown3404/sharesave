@@ -7,10 +7,14 @@ CONNECT to port 443 after resolving and validating public destination IPs.
 No cookies, credentials, browser profiles, external configs or plugins are
 loaded. FFmpeg is optional and only used for local merging/remuxing.
 """
+import html
 import ipaddress
 import json
 import os
 import re
+import ssl
+import urllib.error
+import urllib.request
 import select
 import shutil
 import signal
@@ -349,6 +353,74 @@ def _proxy_env(proxy_url):
     }
 
 
+
+def _diag_facebook_mobile_canonical(url, proxy_url, deadline):
+    # Temporary diagnostic only: fetch public share page with a mobile Safari UA.
+    try:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or '').lower().rstrip('.')
+        if not (host == 'facebook.com' or host.endswith('.facebook.com')) or not parsed.path.startswith('/share/'):
+            return None
+        ua = ('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) '
+              'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1')
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({'https': proxy_url}),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+        req = urllib.request.Request(url, headers={
+            'User-Agent': ua,
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-us,en;q=0.5',
+        })
+        left = max(1.0, min(10.0, deadline - time.monotonic()))
+        with opener.open(req, timeout=left) as response:
+            status = response.status
+            final_host = (urlsplit(response.geturl()).hostname or '').lower().rstrip('.')
+            content_type = (response.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+            body = response.read(131073)
+        print('facebook_share_probe status=' + str(status) + ' host=' + final_host +
+              ' type=' + content_type + ' bytes=' + str(len(body)), file=sys.stderr, flush=True)
+        if status != 200 or content_type != 'text/html' or len(body) > 131072:
+            return None
+        text = body.decode('utf-8', 'replace')
+        candidates = []
+        for tag in re.findall(r'<meta\b[^>]*>', text, re.I):
+            if re.search(r'(?:property|name)=["\']og:url["\']', tag, re.I):
+                m = re.search(r'content=["\']([^"\']+)', tag, re.I)
+                if m:
+                    candidates.append(m.group(1))
+        for tag in re.findall(r'<link\b[^>]*>', text, re.I):
+            if re.search(r'rel=["\']canonical["\']', tag, re.I):
+                m = re.search(r'href=["\']([^"\']+)', tag, re.I)
+                if m:
+                    candidates.append(m.group(1))
+        for raw_candidate in candidates:
+            try:
+                cand = html.unescape(raw_candidate).strip()
+                cu = urlsplit(cand)
+                chost = (cu.hostname or '').lower().rstrip('.')
+                if (cu.scheme != 'https' or not (chost == 'facebook.com' or chost.endswith('.facebook.com'))
+                        or cu.username or cu.password or cu.port not in (None, 443) or cu.fragment
+                        or len(cand) > 2048):
+                    continue
+                parts = [x for x in cu.path.split('/') if x]
+                category = 'other'
+                if len(parts) >= 2 and parts[1] in ('posts', 'videos'):
+                    category = parts[1]
+                elif parts and parts[0] in ('reel', 'watch', 'share'):
+                    category = parts[0]
+                elif parts and parts[0] in ('video.php', 'permalink.php', 'story.php'):
+                    category = 'php'
+                if category in ('other', 'share'):
+                    continue
+                print('facebook_share_candidate category=' + category + ' host=' + chost,
+                      file=sys.stderr, flush=True)
+                return cand
+            except Exception:
+                continue
+    except Exception as error:
+        print('facebook_share_probe_error=' + type(error).__name__, file=sys.stderr, flush=True)
+    return None
+
 def metadata(url, deadline, resolve_public, ytdlp_bin=None, platform=None):
     ytdlp_bin = ytdlp_bin or find_ytdlp()
     if not ytdlp_bin:
@@ -369,6 +441,24 @@ def metadata(url, deadline, resolve_public, ytdlp_bin=None, platform=None):
         if proxy.budget.exceeded:
             raise ExtractionError('extractor_output_limit', 'The source returned too much metadata traffic.')
         if code != 0:
+            try:
+                candidate = _diag_facebook_mobile_canonical(url, proxy_url, deadline)
+            except Exception as error:
+                candidate = None
+                print('facebook_share_fallback_error=' + type(error).__name__, file=sys.stderr, flush=True)
+            if candidate:
+                try:
+                    args2 = _base_command(ytdlp_bin, proxy_url, deadline, tempdir)
+                    args2 += ['--skip-download', '--dump-single-json', '--', candidate]
+                    code2, stdout2, stderr2 = run_bounded(args2, deadline, cwd=tempdir, env_extra=env)
+                    print('facebook_share_candidate_extract code=' + str(code2), file=sys.stderr, flush=True)
+                    if code2 == 0 and not proxy.budget.exceeded:
+                        data2 = json.loads(stdout2.decode('utf-8'))
+                        ffmpeg = find_ffmpeg()
+                        return normalize_metadata(data2, ffmpeg_available=bool(ffmpeg),
+                                                 platform=platform or platform_for(url))
+                except Exception as error:
+                    print('facebook_share_candidate_error=' + type(error).__name__, file=sys.stderr, flush=True)
             raw = stderr.decode('utf-8', 'replace')
             def safe_redirect(line):
                 if 'Following redirect to ' not in line:
