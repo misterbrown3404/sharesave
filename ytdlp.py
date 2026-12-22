@@ -362,22 +362,23 @@ def metadata(url, deadline, resolve_public, ytdlp_bin=None, platform=None):
     try:
         proxy_url = proxy.start()
         args = _base_command(ytdlp_bin, proxy_url, deadline, tempdir)
-        args += ['--skip-download', '--dump-single-json', '--', url]
+        args += ['--verbose', '--skip-download', '--dump-single-json', '--', url]
         env = _proxy_env(proxy_url)
         env.update({'HOME': homedir, 'TMPDIR': homedir})
         code, stdout, stderr = run_bounded(args, deadline, cwd=tempdir, env_extra=env)
         if proxy.budget.exceeded:
             raise ExtractionError('extractor_output_limit', 'The source returned too much metadata traffic.')
         if code != 0:
-            detail = re.sub(r'https?://\S+', '<url>', stderr.decode('utf-8', 'replace'))
-            detail = re.sub(r'\s+', ' ', detail).strip()[:1200]
+            raw = stderr.decode('utf-8', 'replace')
+            detail = re.sub(r'https?://\S+', '<url>', raw)
+            detail = re.sub(r'\s+', ' ', detail).strip()[:5000]
             try:
                 version = subprocess.run([ytdlp_bin, '--version'], stdout=subprocess.PIPE,
                                          stderr=subprocess.DEVNULL, timeout=5).stdout.decode().strip()
             except Exception:
                 version = 'unknown'
-            print('extractor_version=' + version + ' stderr=' + detail, file=sys.stderr, flush=True)
-            raise classify_extractor_error(stderr.decode('utf-8', 'replace'))
+            print('extractor_version=' + version + ' detail=' + detail, file=sys.stderr, flush=True)
+            raise classify_extractor_error(raw)
         try:
             data = json.loads(stdout.decode('utf-8'))
         except (ValueError, UnicodeDecodeError):
