@@ -309,6 +309,12 @@ bytes, matching `Content-Length`/`X-ShareSave-Name`/`X-ShareSave-Mime` and
 `ftypisom` header in 13.16 s (headers at 11.75 s). These were API/real-server
 checks; no browser media auto-download was run.
 
+### Facebook share shortlink fallback (22 December 2026)
+
+Railway's yt-dlp 2026.12.12 followed `https://www.facebook.com/share/v/14y6gXbpA8k/?mibextid=wwXIfr` to a `www.facebook.com/login` redirect and raised `Unsupported URL`, while the canonical `/reel/1920243332722183/` page resolved and downloaded. The same failed for the older `/share/r/1AAvSd9UC1/` shortlink even after the dual-stack DNS fix. Commits `a7ab6dd` and `fb910fd` resolve only Facebook `/share/v/` and `/share/r/` URLs by fetching the bounded public share page through the validated egress proxy with a mobile Safari user agent, accepting only same-site HTTPS canonical/`og:url` metadata pointing at a public Facebook post/video/reel/watch/php page, and retrying the extractor once for both metadata and downloads. No cookies, login, DRM or authentication bypass is used; redirects stay on Facebook and stop at login/checkpoint pages; without safe canonical metadata the original error is returned honestly.
+
+Live on deployment `195bc14e-7166-4665-9efe-0717cbc0efde` (`fb910fd`, `SUCCESS`) on 22 December 2026: the supplied `/share/v/14y6gXbpA8k/` resolved HTTP 200 `media` (8 formats) and `/api/file` `format_id:"hd"` returned HTTP 200, 9,026,204 bytes `video/mp4` (`ftypisom` MP4, SHA-256 matching the canonical `/reel/` workaround); the supplied `/share/r/1AAvSd9UC1/` resolved HTTP 200 `media` (11 formats) and `/api/file` `format_id:"sd"` returned HTTP 200, 3,527,098 bytes `video/mp4` (`ftypisom`). Invalid share code and `https://example.com/` returned honest 422 `unsupported_source`. These are point-in-time server/API checks, not guaranteed Facebook coverage; final browser/Photos/Files saves remain unverified by ShareSave. Local fixture tests (`213` Python tests) cover share-URL validation, metadata parsing, unsafe target rejection and download retry/cleanup.
+
 ## Reproduce
 
 The probes used the same public URLs listed above through
