@@ -1,5 +1,58 @@
 # Facebook and Instagram Shortcut investigation — 21–22 December 2026
 
+## Update — 23 December 2026 (Threads extraction added; YouTube bot-check finding)
+
+The operator reported that Facebook, Instagram, X and TikTok video worked from
+the deployment while Threads and YouTube video did not. Commit `5bc7d3b`
+adds bounded public Threads post extraction without adding cookies, login or
+auth bypass (details in `docs/PLATFORM_EVALUATION.md`):
+
+- `resolver.py` recognizes HTTPS `threads.com`/`threads.net` `@user/post/<code>`
+  posts as `threads`/`Threads`, validates post codes and safe public HTTPS
+  media URLs, and accepts an explicit `normalize_metadata(..., source=...)`.
+- `ytdlp.py` fetches the public post page through the existing validated
+  `LocalEgressProxy` with a mobile Safari user agent and HTML `Accept` header
+  (same-site redirects max 3, login/checkpoint refused, 4 MiB cap), parses
+  embedded JSON post objects matching the post code with bounded traversal to
+  list deduplicated safe public HTTPS `video_versions` (format IDs `v<type>`),
+  reports `source: "threads-public-page"`, and falls back to the post's public
+  `/embed` page (safe `<video>`/`<source>` URLs, format `embed`) if the main
+  page is blocked or lacks post JSON.
+- Downloads re-fetch the public post/embed page and resolve the selector to a
+  fresh CDN URL for yt-dlp's generic download path (`--format best`). Stale
+  selectors return `format_unavailable`; posts without public video return
+  `no_downloadable_formats`; 401/login redirect/403/404/429 map honestly.
+- `requirements.txt` now installs `yt-dlp[default,deno]>=2026.12.12,<2027`
+  (Python 3.11+; Docker uses Python 3.12), providing `yt-dlp-ejs 0.9.0` and a
+  Deno runtime for yt-dlp's own normal EJS logic. No bridge, cookie or
+  bot-check bypass is implemented.
+
+Validation: `PYTHONPYCACHEPREFIX=/private/tmp/sharesave-pycache sh deploy/release-check.sh`
+passed outside the sandbox (`30` Node tests, `230` Python tests, syntax checks,
+`git diff --check`). Railway deployment `8eac4fa1-81e7-4184-a545-e92e4c0de20a`
+(`5bc7d3b`) observed `SUCCESS`. Local bounded extraction (same proxy policy)
+resolved the public Threads video post `https://www.threads.com/@instagram/post/DQNCKbZjq-v`
+with `v101`–`v103` (720×1280 MP4, `source: "threads-public-page"`, selected
+`v103`) and downloaded 2,552,492 bytes `video/mp4` (`ftypisom`); a `/media`
+post resolved 3 formats (960×720), an image-only post returned
+`no_downloadable_formats`, and the public `/embed` sample parsed a safe MP4 URL
+(ranged HTTP 206 `video/mp4`, total 613,346 bytes). Temporary files were
+removed.
+
+Live on Railway: the same public Threads post returned HTTP 503 `rate_limited`
+(the Threads main page and `/embed` fallback both returned HTTP 429 from the
+Railway `ams` egress IP), and public YouTube
+`https://www.youtube.com/watch?v=jNQXAC9IVRw` returned HTTP 422 `auth_required`.
+A temporary redacted stderr-category diagnostic on diagnostic deployment
+`a754ba1b-f1f3-433c-a9d3-20f1f6cb78c9` observed YouTube
+`flags=not_a_bot,sign_in,cookies`; the logging was removed before commit
+`5bc7d3b`. In a local `python:3.12` container with `yt-dlp 2026.12.12` +
+`yt-dlp-ejs` + Deno, the public YouTube `--skip-download` probe succeeded from
+the local network, so the Railway failure is an egress/bot-check limitation,
+not a missing JS runtime. No bypass was attempted. Threads extraction is not
+claimed to work from Railway; final browser/Photos/Files saves remain
+unverified and these are point-in-time best-effort results.
+
 ## Update — 22 December 2026 (root cause fixed)
 
 The Railway extraction failures were traced to hostname resolution for dual-stack sites. `_validated_public_host()` validated every A/AAAA answer as public, then returned `sorted(ips)[0]`. On Railway DNS returned both families for Facebook/Instagram and lexicographic sorting selected IPv6; the container network has no IPv6 route, so `LocalEgressProxy` failed at `connect` with `OSError errno=101` (`ENETUNREACH`). yt-dlp reported the connection as closed without response, which surfaced as HTTP 422 `extraction_failed`. Local DNS returned only IPv4, which is why local probes succeeded. Temporary URL-redacted diagnostics (commit `72a6873`) observed `egress_proxy_error stage=connect host=www.instagram.com exc=OSError errno=101`; they were removed in the fix commit.

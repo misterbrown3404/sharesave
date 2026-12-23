@@ -315,6 +315,60 @@ Railway's yt-dlp 2026.12.12 followed `https://www.facebook.com/share/v/14y6gXbpA
 
 Live on deployment `195bc14e-7166-4665-9efe-0717cbc0efde` (`fb910fd`, `SUCCESS`) on 22 December 2026: the supplied `/share/v/14y6gXbpA8k/` resolved HTTP 200 `media` (8 formats) and `/api/file` `format_id:"hd"` returned HTTP 200, 9,026,204 bytes `video/mp4` (`ftypisom` MP4, SHA-256 matching the canonical `/reel/` workaround); the supplied `/share/r/1AAvSd9UC1/` resolved HTTP 200 `media` (11 formats) and `/api/file` `format_id:"sd"` returned HTTP 200, 3,527,098 bytes `video/mp4` (`ftypisom`). Invalid share code and `https://example.com/` returned honest 422 `unsupported_source`. These are point-in-time server/API checks, not guaranteed Facebook coverage; final browser/Photos/Files saves remain unverified by ShareSave. Local fixture tests (`213` Python tests) cover share-URL validation, metadata parsing, unsafe target rejection and download retry/cleanup.
 
+### Public Threads extraction and YouTube runtime check (23 December 2026)
+
+Commit `5bc7d3b` adds a bounded public Threads adapter to `ytdlp.py` (no
+yt-dlp Threads extractor exists) and updates `requirements.txt` to
+`yt-dlp[default,deno]>=2026.12.12,<2027` (Python 3.11+; Railway image uses
+Python 3.12) so yt-dlp has `yt-dlp-ejs 0.9.0` and a Deno runtime for its own
+normal extraction logic. The runtime is not used to bypass login, cookies or
+bot checks.
+
+- Threads URL handling accepts only HTTPS `threads.com`/`threads.net`
+  `@user/post/<code>` paths (optional `/media`, query stripped before fetch),
+  validates same-site redirects (max 3, login/checkpoint refused) and fetches at
+  most 4 MiB of public HTML through the existing validated `LocalEgressProxy`
+  with a mobile Safari user agent and HTML `Accept` header. It parses embedded
+  JSON post objects by matching `code` with bounded traversal, extracts safe
+  public HTTPS `video_versions` (deduplicated, format IDs `v<type>` such as
+  `v101`, `v102`, `v103`, no credentials/private IP/custom ports), and reports
+  `source: "threads-public-page"` instead of falsely claiming `yt-dlp`.
+- If the main post page is blocked or lacks post JSON, the adapter fetches the
+  post's public `/embed` page and parses only safe public HTTPS
+  `<video>`/`<source>` URLs as format `embed`; no auth bypass is involved.
+  Downloads re-fetch the public post/embed page and resolve the selector to a
+  fresh CDN URL for yt-dlp's generic download path (`--format best`). Stale
+  selectors return `format_unavailable`; posts with no public video return
+  `no_downloadable_formats`; 401/302-to-login → `auth_required`, 403 →
+  `platform_blocked`, 404/410 → `unavailable`, 429 → `rate_limited` (503).
+- `resolver.py` classifies Threads posts as platform `threads`/label `Threads`,
+  adds `threads.com`/`threads.net` to media-page hosts, shares
+  `safe_https_media_url` with the existing format validator, and accepts an
+  explicit `normalize_metadata(..., source=...)` for the honest source label.
+
+Local bounded verification (23 December 2026):
+
+| Case | Result |
+| --- | --- |
+| `https://www.threads.com/@instagram/post/DQNCKbZjq-v` | Metadata returned 3 formats `v101`–`v103` (720×1280 MP4, `source: threads-public-page`, selected `v103`); yt-dlp download of `v103` produced 2,552,492 bytes `video/mp4` with `ftypisom` header and temporary files removed. |
+| `https://www.threads.com/@zuck/post/DhBo9uzkuuy/media` | Metadata returned 3 formats `v101`–`v103` (960×720 MP4, selected `v103`). |
+| `https://www.threads.com/@nasa/post/DaDiBxclMT9` (image post) | Honest `no_downloadable_formats` (“This Threads post has no public downloadable video.”). |
+| Public `/embed` page for the first post | Parsed a safe public HTTPS `<source>` MP4 URL; ranged probe returned HTTP 206 `video/mp4`, total 613,346 bytes. |
+
+Railway deployment-network check on `8eac4fa1-81e7-4184-a545-e92e4c0de20a`
+(commit `5bc7d3b`, `SUCCESS`; `30` Node tests and `230` Python tests passed
+locally, including Threads parser/metadata/download/embed/error tests):
+
+| Case | Railway `/api/resolve` result |
+| --- | --- |
+| Public Threads video post above | HTTP 503 `rate_limited`; Threads returned HTTP 429 from the Railway `ams` egress IP for both the main post page and the public `/embed` fallback. Honest failure; no proxy rotation, cookie or bypass workaround was added. |
+| `https://www.youtube.com/watch?v=jNQXAC9IVRw` | HTTP 422 `auth_required`. A temporary redacted stderr-category diagnostic on diagnostic deployment `a754ba1b-f1f3-433c-a9d3-20f1f6cb78c9` observed YouTube “not a bot”/sign-in/cookie text (`flags=not_a_bot,sign_in,cookies`); the diagnostic logging was removed before final commit `5bc7d3b`. In a local `python:3.12` container with `yt-dlp 2026.12.12` + `yt-dlp-ejs` + Deno, a public YouTube `--skip-download` probe succeeded from the local network, so the Railway failure is a platform bot-check/egress limitation rather than missing JS runtime. No authentication/bot-check bypass was attempted. |
+
+These are point-in-time, egress-dependent results. Threads extraction is
+verified from the local network but not from the Railway deployment; YouTube
+remains best-effort and returned an honest auth-required error from Railway.
+Final browser/Photos/Files saves remain unverified by ShareSave.
+
 ## Reproduce
 
 The probes used the same public URLs listed above through
