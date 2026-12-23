@@ -30,10 +30,11 @@ ALLOWED_PROTOCOLS = {'https', 'http', 'm3u8', 'm3u8_native', 'http_dash_segments
                      'http_dash_fragments', 'dash', 'https+http'}
 PLATFORM_LABELS = {
     'facebook': 'Facebook', 'instagram': 'Instagram', 'tiktok': 'TikTok',
-    'x': 'X', 'reddit': 'Reddit', 'pinterest': 'Pinterest',
-    'mastodon': 'Mastodon', 'youtube': 'YouTube', 'vimeo': 'Vimeo',
-    'dailymotion': 'Dailymotion', 'soundcloud': 'SoundCloud',
-    'twitch': 'Twitch', 'streamable': 'Streamable', 'imgur': 'Imgur',
+    'threads': 'Threads', 'x': 'X', 'reddit': 'Reddit',
+    'pinterest': 'Pinterest', 'mastodon': 'Mastodon', 'youtube': 'YouTube',
+    'vimeo': 'Vimeo', 'dailymotion': 'Dailymotion',
+    'soundcloud': 'SoundCloud', 'twitch': 'Twitch',
+    'streamable': 'Streamable', 'imgur': 'Imgur',
     'archive': 'Internet Archive', 'wikimedia': 'Wikimedia',
     'generic': 'Web media',
 }
@@ -41,6 +42,7 @@ PLATFORM_DOMAINS = (
     ('facebook', ('facebook.com', 'fb.com', 'fb.watch', 'm.facebook.com')),
     ('instagram', ('instagram.com', 'instagr.am')),
     ('tiktok', ('tiktok.com',)),
+    ('threads', ('threads.com', 'threads.net')),
     ('x', ('x.com', 'twitter.com', 't.co')),
     ('reddit', ('reddit.com', 'redd.it', 'redditmedia.com')),
     ('pinterest', ('pinterest.com', 'pin.it')),
@@ -60,11 +62,13 @@ PLATFORM_DOMAINS = (
 # as archive.org and wikimedia.org deliberately try HEAD first and fall back to
 # extraction when the response is a web page.
 MEDIA_PAGE_HOSTS = {
-    'facebook.com', 'instagram.com', 'tiktok.com', 'x.com', 'twitter.com',
-    'reddit.com', 'pinterest.com', 'mastodon.social', 'youtube.com',
-    'vimeo.com', 'dailymotion.com', 'soundcloud.com', 'twitch.tv',
-    'streamable.com',
+    'facebook.com', 'instagram.com', 'tiktok.com', 'threads.com',
+    'threads.net', 'x.com', 'twitter.com', 'reddit.com', 'pinterest.com',
+    'mastodon.social', 'youtube.com', 'vimeo.com', 'dailymotion.com',
+    'soundcloud.com', 'twitch.tv', 'streamable.com',
 }
+THREADS_POST_PATH_RE = re.compile(
+    r'^/@[A-Za-z0-9._]{1,64}/post/([A-Za-z0-9_-]{1,64})(?:/media)?/?$')
 
 
 class ExtractionError(Exception):
@@ -117,6 +121,46 @@ def is_mastodon_status(raw):
     if u.scheme != 'https' or u.netloc != 'mastodon.social' or u.query or u.fragment:
         return False
     return bool(re.fullmatch(r'/@[A-Za-z0-9_]+/[0-9]+/?', u.path))
+
+
+def threads_post_code(raw):
+    """Return the shortcode for a public Threads post URL, else None."""
+    try:
+        u = urlsplit(raw)
+    except (ValueError, TypeError):
+        return None
+    if u.scheme != 'https' or u.username or u.password or u.port not in (None, 443) or u.fragment:
+        return None
+    host = (u.hostname or '').lower().rstrip('.')
+    if not (_matches(host, 'threads.com') or _matches(host, 'threads.net')):
+        return None
+    if any(ord(c) < 33 or ord(c) == 127 for c in raw):
+        return None
+    match = THREADS_POST_PATH_RE.fullmatch(u.path)
+    return match.group(1) if match else None
+
+
+def safe_https_media_url(url):
+    """Validate a public HTTPS media URL without fetching it."""
+    if not isinstance(url, str) or not url.startswith('https://'):
+        return False
+    try:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or '').lower().rstrip('.')
+        if (parsed.scheme != 'https' or not host or
+                parsed.username or parsed.password or parsed.port not in (None, 443) or
+                host == 'localhost' or host.endswith('.localhost') or '\\' in url or
+                any(ord(c) < 33 or ord(c) == 127 for c in url)):
+            return False
+        try:
+            address = ipaddress.ip_address(host)
+            if not address.is_global or address.is_multicast:
+                return False
+        except ValueError:
+            pass
+    except ValueError:
+        return False
+    return True
 
 
 def is_safe_format_id(value):
@@ -209,23 +253,7 @@ def _video_format(raw):
     if protocol is not None and str(protocol).lower() not in ALLOWED_PROTOCOLS:
         return None
     url = raw.get('url')
-    if not isinstance(url, str) or not url.startswith('https://'):
-        return None
-    try:
-        parsed = urlsplit(url)
-        host = (parsed.hostname or '').lower().rstrip('.')
-        if (parsed.scheme != 'https' or not host or
-                parsed.username or parsed.password or parsed.port not in (None, 443) or
-                host == 'localhost' or host.endswith('.localhost') or '\\' in url or
-                any(ord(c) < 33 or ord(c) == 127 for c in url)):
-            return None
-        try:
-            address = ipaddress.ip_address(host)
-            if not address.is_global or address.is_multicast:
-                return None
-        except ValueError:
-            pass
-    except ValueError:
+    if not safe_https_media_url(url):
         return None
     vcodec = raw.get('vcodec')
     acodec = raw.get('acodec')
@@ -328,7 +356,7 @@ def _public_choice(choice, platform):
     }
 
 
-def normalize_metadata(data, ffmpeg_available=False, platform='generic'):
+def normalize_metadata(data, ffmpeg_available=False, platform='generic', source='yt-dlp'):
     if not isinstance(data, dict):
         raise ExtractionError('extraction_failed', 'The extractor returned an unexpected response.', 502)
     if data.get('_has_drm') or data.get('has_drm'):
@@ -415,7 +443,7 @@ def normalize_metadata(data, ffmpeg_available=False, platform='generic'):
         'kind': 'media',
         'platform': platform,
         'platform_label': platform_label(platform),
-        'source': 'yt-dlp',
+        'source': source,
         'title': title,
         'uploader': uploader,
         'duration': duration,

@@ -927,6 +927,19 @@ class Tests(unittest.TestCase):
         self.assertEqual(metadata.call_args.args[0],'https://www.facebook.com/share/v/abc/')
         self.assertEqual(metadata.call_args.kwargs['ytdlp_bin'],'/venv/bin/yt-dlp')
 
+    def test_resolve_threads_post_uses_media_page_path(self):
+        info=self.media_info()
+        with patch('server.destination',return_value=('www.threads.com','93.184.216.34','/')), \
+                patch('server.ytdlp.find_ytdlp',return_value='/venv/bin/yt-dlp'), \
+                patch('server.ytdlp.metadata',return_value=info) as metadata, \
+                patch('server.source') as source:
+            res=TestClient(server.app).post('/api/resolve',json={'url':'https://www.threads.com/@instagram/post/DQNCKbZjq-v'})
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.json(),info)
+        source.assert_not_called()
+        metadata.assert_called_once()
+        self.assertEqual(metadata.call_args.args[0],'https://www.threads.com/@instagram/post/DQNCKbZjq-v')
+
     def test_resolve_media_errors(self):
         with patch('server.destination',return_value=('www.facebook.com','93.184.216.34','/')), \
                 patch('server.ytdlp.find_ytdlp',return_value=None):

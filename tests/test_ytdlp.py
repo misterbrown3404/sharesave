@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import socket
@@ -334,6 +335,320 @@ class MetadataTests(TemporaryDirectory):
                            lambda host, deadline: '93.184.216.34', ytdlp_bin=script)
         self.assertEqual(len(created), 1)
         self.assertFalse(os.path.exists(created[0]))
+
+
+def threads_page(code, versions=None, caption='A Threads clip', username='alice',
+                 full_name='Alice', media_type=2, extra_posts=(), malformed=False):
+    post = {
+        'code': code,
+        'media_type': media_type,
+        'user': {'username': username, 'full_name': full_name},
+        'caption': {'text': caption},
+    }
+    if versions is not None:
+        post['video_versions'] = versions
+    if media_type == 1:
+        post['image_versions2'] = {'candidates': [{'url': 'https://cdn.example.com/photo.jpg'}]}
+    posts = list(extra_posts) + [post]
+    payload = {'require': [['ScheduledServerJS', 'handle', None, [{
+        '__bbox': {'require': [['x', None, None, [{
+            '__bbox': {'result': {'data': {'media': posts}}},
+        }]]]},
+    }]]]}
+    scripts = ''
+    if malformed:
+        scripts += '<script type="application/json">{"broken": </script>'
+    scripts += '<script type="application/json" data-sjs>' + json.dumps(payload) + '</script>'
+    return (
+        '<html><head><meta property="og:description" content="OG description text"></head>'
+        '<body>' + scripts + '</body></html>'
+    )
+
+
+def threads_versions(specs):
+    return [
+        {'type': kind, 'url': url, 'width': width, 'height': height}
+        for kind, url, width, height in specs
+    ]
+
+
+def threads_embed_page(url='https://cdn.example.com/embed.mp4?token=z',
+                       caption='Embed caption', username='alice'):
+    return (
+        '<html><body>'
+        '<div class="NameContainer"><div class="AuthorIdentity">'
+        '<a class="HeaderLink"><span>' + html.escape(username) + '</span></a>'
+        '</div></div>'
+        '<span class="BodyTextContainer"><span>' + html.escape(caption) + '</span></span>'
+        '<video controls="1"><source src="' + html.escape(url) + '"></video>'
+        '</body></html>'
+    )
+
+
+class ThreadsPostTests(TemporaryDirectory):
+    def page(self):
+        return threads_page('DQNCKbZjq-v', threads_versions([
+            (101, 'https://cdn.example.com/v101.mp4?token=a', 720, 1280),
+            (102, 'https://cdn.example.com/v102.mp4?token=b', 720, 1280),
+            (103, 'https://cdn.example.com/v103.mp4?token=c', 720, 1280),
+        ]))
+
+    def test_fetch_url_strips_query_and_trailing_slash(self):
+        self.assertEqual(
+            ytdlp._threads_post_fetch_url(
+                'https://www.threads.net/@user/post/abc/?xmt=1&foo=2'),
+            'https://www.threads.net/@user/post/abc')
+        self.assertEqual(
+            ytdlp._threads_post_fetch_url(
+                'https://www.threads.com/@user/post/abc/media'),
+            'https://www.threads.com/@user/post/abc')
+        self.assertEqual(
+            ytdlp._threads_post_embed_url(
+                'https://www.threads.com/@user/post/abc/media?xmt=1'),
+            'https://www.threads.com/@user/post/abc/embed')
+
+    def test_parser_finds_matching_post_and_ignores_other_posts(self):
+        other = {
+            'code': 'other-code',
+            'media_type': 2,
+            'video_versions': [{'type': 101, 'url': 'https://cdn.example.com/other.mp4',
+                                'width': 640, 'height': 360}],
+        }
+        body = threads_page('DQNCKbZjq-v', threads_versions([
+            (101, 'https://cdn.example.com/v101.mp4', 720, 1280),
+        ]), extra_posts=[other], malformed=True)
+        payload = ytdlp._threads_post_payload(body, 'DQNCKbZjq-v')
+        self.assertEqual([item['format_id'] for item in payload['video_versions']], ['v101'])
+        self.assertEqual(payload['video_versions'][0]['url'], 'https://cdn.example.com/v101.mp4')
+        self.assertEqual(payload['title'], 'A Threads clip')
+        self.assertEqual(payload['uploader'], 'Alice')
+
+    def test_parser_filters_unsafe_urls_and_duplicate_types(self):
+        body = threads_page('DQNCKbZjq-v', [
+            {'type': 101, 'url': 'http://cdn.example.com/a.mp4', 'width': 720, 'height': 1280},
+            {'type': 102, 'url': 'https://127.0.0.1/a.mp4', 'width': 720, 'height': 1280},
+            {'type': 103, 'url': 'https://cdn.example.com/a.mp4', 'width': 720, 'height': 1280},
+            {'type': 103, 'url': 'https://cdn.example.com/b.mp4', 'width': 720, 'height': 1280},
+            {'type': 104, 'url': 'https://user:pass@cdn.example.com/c.mp4'},
+            {'type': 105, 'url': 'https://cdn.example.com/d.mp4', 'width': 0, 'height': 99999},
+        ])
+        payload = ytdlp._threads_post_payload(body, 'DQNCKbZjq-v')
+        self.assertEqual([item['format_id'] for item in payload['video_versions']],
+                         ['v103', 'v105'])
+        self.assertIsNone(payload['video_versions'][1]['raw']['width'])
+        self.assertIsNone(payload['video_versions'][1]['raw']['height'])
+
+    def test_parser_falls_back_to_og_description(self):
+        body = threads_page('DQNCKbZjq-v', threads_versions([
+            (101, 'https://cdn.example.com/v101.mp4', 720, 1280),
+        ]), caption='')
+        payload = ytdlp._threads_post_payload(body, 'DQNCKbZjq-v')
+        self.assertEqual(payload['title'], 'OG description text')
+
+    def test_metadata_falls_back_to_public_embed_page_on_rate_limit(self):
+        embed = threads_embed_page()
+        calls = []
+
+        def fake_fetch(url, proxy_url, deadline):
+            calls.append(url)
+            if url.endswith('/embed'):
+                return embed
+            raise resolver.ExtractionError('rate_limited', 'The source is rate-limiting extraction.', 503)
+
+        with patch.object(ytdlp, '_fetch_threads_post_page', side_effect=fake_fetch), \
+                patch.object(ytdlp, 'find_ffmpeg', return_value=None):
+            result = ytdlp.metadata(
+                'https://www.threads.com/@instagram/post/DQNCKbZjq-v',
+                time.monotonic() + 5, lambda host, deadline: '93.184.216.34',
+                ytdlp_bin='/bin/true')
+        self.assertEqual(calls, [
+            'https://www.threads.com/@instagram/post/DQNCKbZjq-v',
+            'https://www.threads.com/@instagram/post/DQNCKbZjq-v/embed',
+        ])
+        self.assertEqual(result['source'], 'threads-public-page')
+        self.assertEqual(result['title'], 'Embed caption')
+        self.assertEqual(result['uploader'], 'alice')
+        self.assertEqual([item['id'] for item in result['formats']], ['embed'])
+        self.assertEqual(result['formats'][0]['mime'], 'video/mp4')
+
+    def test_metadata_embed_fallback_without_safe_video_preserves_primary_error(self):
+        embed = threads_embed_page(url='https://127.0.0.1/private.mp4')
+
+        def fake_fetch(url, proxy_url, deadline):
+            if url.endswith('/embed'):
+                return embed
+            raise resolver.ExtractionError('platform_blocked', 'Threads is blocking requests.', 422)
+
+        with patch.object(ytdlp, '_fetch_threads_post_page', side_effect=fake_fetch), \
+                patch.object(ytdlp, 'find_ffmpeg', return_value=None):
+            with self.assertRaises(resolver.ExtractionError) as ctx:
+                ytdlp.metadata(
+                    'https://www.threads.com/@instagram/post/DQNCKbZjq-v',
+                    time.monotonic() + 5, lambda host, deadline: '93.184.216.34',
+                    ytdlp_bin='/bin/true')
+        self.assertEqual(ctx.exception.code, 'platform_blocked')
+
+    def test_metadata_no_video_post_does_not_try_embed(self):
+        body = threads_page('DQNCKbZjq-v', None, media_type=1)
+        with patch.object(ytdlp, '_fetch_threads_post_page', return_value=body) as fetch, \
+                patch.object(ytdlp, 'find_ffmpeg', return_value=None):
+            with self.assertRaises(resolver.ExtractionError) as ctx:
+                ytdlp.metadata('https://www.threads.com/@instagram/post/DQNCKbZjq-v',
+                               time.monotonic() + 5,
+                               lambda host, deadline: '93.184.216.34',
+                               ytdlp_bin='/bin/true')
+        self.assertEqual(ctx.exception.code, 'no_downloadable_formats')
+        self.assertEqual(fetch.call_count, 1)
+
+    def test_download_embed_selector_uses_fresh_embed_video_url(self):
+        record = os.path.join(self.temp.name, 'args.json')
+        script = make_script(self.temp.name, 'yt-dlp-threads-embed', (
+            'import json, sys\n'
+            'open(' + repr(record) + ', "w").write(json.dumps(sys.argv))\n'
+            'open("download.mp4", "wb").write(b"embed-bytes")\n'
+        ))
+
+        def fake_fetch(url, proxy_url, deadline):
+            return threads_embed_page(
+                url='https://cdn.example.com/embed.mp4?fresh=1')
+
+        with patch.object(ytdlp, '_fetch_threads_post_page', side_effect=fake_fetch) as fetch, \
+                patch.object(ytdlp, 'find_ffmpeg', return_value=None):
+            item = ytdlp.download(
+                'https://www.threads.com/@instagram/post/DQNCKbZjq-v', 'embed',
+                time.monotonic() + 15, lambda host, deadline: '93.184.216.34',
+                ytdlp_bin=script)
+        self.addCleanup(lambda: os.path.exists(item['tempdir']) and
+                        __import__('shutil').rmtree(item['tempdir'], ignore_errors=True))
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(fetch.call_args_list[1].args[0],
+                         'https://www.threads.com/@instagram/post/DQNCKbZjq-v/embed')
+        self.assertEqual(item['name'], 'sharesave-threads.mp4')
+        self.assertEqual(Path(item['path']).read_bytes(), b'embed-bytes')
+        args = json.loads(Path(record).read_text())
+        self.assertEqual(args[-1], 'https://cdn.example.com/embed.mp4?fresh=1')
+        self.assertEqual(args[args.index('--format') + 1], 'best')
+
+    def test_metadata_returns_honest_threads_formats_without_running_extractor(self):
+        marker = os.path.join(self.temp.name, 'extractor-ran')
+        script = make_script(self.temp.name, 'yt-dlp-marker',
+                             'open(' + repr(marker) + ', "w").write("ran")\n')
+        with patch.object(ytdlp, '_fetch_threads_post_page', return_value=self.page()) as fetch, \
+                patch.object(ytdlp, 'find_ffmpeg', return_value=None):
+            result = ytdlp.metadata(
+                'https://www.threads.com/@instagram/post/DQNCKbZjq-v?xmt=abc',
+                time.monotonic() + 5, lambda host, deadline: '93.184.216.34',
+                ytdlp_bin=script)
+        self.assertFalse(os.path.exists(marker))
+        self.assertEqual(result['platform'], 'threads')
+        self.assertEqual(result['platform_label'], 'Threads')
+        self.assertEqual(result['source'], 'threads-public-page')
+        self.assertEqual(result['title'], 'A Threads clip')
+        self.assertEqual(result['uploader'], 'Alice')
+        self.assertEqual([item['id'] for item in result['formats']],
+                         ['v101', 'v102', 'v103'])
+        self.assertEqual(result['formats'][0]['mime'], 'video/mp4')
+        self.assertEqual(result['formats'][0]['width'], 720)
+        self.assertEqual(result['formats'][0]['height'], 1280)
+        self.assertEqual(result['selected'], 'v103')
+        self.assertEqual(fetch.call_args[0][0],
+                         'https://www.threads.com/@instagram/post/DQNCKbZjq-v')
+
+    def test_metadata_no_video_post_is_honest(self):
+        body = threads_page('DQNCKbZjq-v', None, media_type=1)
+        with patch.object(ytdlp, '_fetch_threads_post_page', return_value=body):
+            with self.assertRaises(resolver.ExtractionError) as ctx:
+                ytdlp.metadata('https://www.threads.com/@instagram/post/DQNCKbZjq-v',
+                               time.monotonic() + 5,
+                               lambda host, deadline: '93.184.216.34',
+                               ytdlp_bin='/bin/true')
+        self.assertEqual(ctx.exception.code, 'no_downloadable_formats')
+
+    def test_metadata_page_without_matching_post_is_honest(self):
+        body = threads_page('other-code', threads_versions([
+            (101, 'https://cdn.example.com/v101.mp4', 720, 1280),
+        ]))
+        with patch.object(ytdlp, '_fetch_threads_post_page', return_value=body):
+            with self.assertRaises(resolver.ExtractionError) as ctx:
+                ytdlp.metadata('https://www.threads.com/@instagram/post/DQNCKbZjq-v',
+                               time.monotonic() + 5,
+                               lambda host, deadline: '93.184.216.34',
+                               ytdlp_bin='/bin/true')
+        self.assertEqual(ctx.exception.code, 'extraction_failed')
+
+    def test_fetch_error_mapping(self):
+        import io
+        import urllib.error
+        opener = patch.object(ytdlp.urllib.request, 'build_opener')
+        cases = [
+            (404, 'unavailable', 422),
+            (401, 'auth_required', 422),
+            (403, 'platform_blocked', 422),
+            (429, 'rate_limited', 503),
+            (302, 'auth_required', 422),
+            (500, 'extraction_failed', 422),
+        ]
+        for status, code, http_status in cases:
+            with self.subTest(status=status):
+                error = urllib.error.HTTPError(
+                    'https://www.threads.com/@a/post/b', status, 'error', {},
+                    io.BytesIO(b''))
+                fake_opener = opener.start()
+                fake_opener.return_value.open.side_effect = error
+                try:
+                    with self.assertRaises(resolver.ExtractionError) as ctx:
+                        ytdlp._fetch_threads_post_page(
+                            'https://www.threads.com/@a/post/b',
+                            'http://127.0.0.1:1', time.monotonic() + 5)
+                finally:
+                    opener.stop()
+                self.assertEqual(ctx.exception.code, code)
+                self.assertEqual(ctx.exception.status, http_status)
+
+    def test_download_re_resolves_selected_version_and_uses_fresh_cdn_url(self):
+        record = os.path.join(self.temp.name, 'args.json')
+        script = make_script(self.temp.name, 'yt-dlp-threads', (
+            'import json, sys\n'
+            'open(' + repr(record) + ', "w").write(json.dumps(sys.argv))\n'
+            'open("download.mp4", "wb").write(b"threads-bytes")\n'
+        ))
+        with patch.object(ytdlp, '_fetch_threads_post_page', return_value=self.page()) as fetch, \
+                patch.object(ytdlp, 'find_ffmpeg', return_value=None):
+            item = ytdlp.download(
+                'https://www.threads.com/@instagram/post/DQNCKbZjq-v', 'v102',
+                time.monotonic() + 15, lambda host, deadline: '93.184.216.34',
+                ytdlp_bin=script)
+        self.addCleanup(lambda: os.path.exists(item['tempdir']) and
+                        __import__('shutil').rmtree(item['tempdir'], ignore_errors=True))
+        self.assertEqual(item['size'], len(b'threads-bytes'))
+        self.assertEqual(item['ext'], 'mp4')
+        self.assertEqual(item['name'], 'sharesave-threads.mp4')
+        self.assertEqual(Path(item['path']).read_bytes(), b'threads-bytes')
+        self.assertEqual(fetch.call_count, 1)
+        args = json.loads(Path(record).read_text())
+        self.assertEqual(args[-1], 'https://cdn.example.com/v102.mp4?token=b')
+        self.assertEqual(args[args.index('--format') + 1], 'best')
+        self.assertNotIn('https://www.threads.com/@instagram/post/DQNCKbZjq-v', args)
+
+    def test_download_no_video_or_stale_selector_is_honest(self):
+        marker = os.path.join(self.temp.name, 'extractor-ran')
+        script = make_script(self.temp.name, 'yt-dlp-threads-marker',
+                             'open(' + repr(marker) + ', "w").write("ran")\n')
+        cases = [
+            (threads_page('DQNCKbZjq-v', None, media_type=1), 'v101', 'no_downloadable_formats'),
+            (self.page(), 'v999', 'format_unavailable'),
+        ]
+        for body, selector, code in cases:
+            with self.subTest(code=code):
+                with patch.object(ytdlp, '_fetch_threads_post_page', return_value=body), \
+                        patch.object(ytdlp, 'find_ffmpeg', return_value=None):
+                    with self.assertRaises(resolver.ExtractionError) as ctx:
+                        ytdlp.download(
+                            'https://www.threads.com/@instagram/post/DQNCKbZjq-v', selector,
+                            time.monotonic() + 15, lambda host, deadline: '93.184.216.34',
+                            ytdlp_bin=script)
+                self.assertEqual(ctx.exception.code, code)
+                self.assertFalse(os.path.exists(marker))
 
 
 class FacebookShareTests(TemporaryDirectory):

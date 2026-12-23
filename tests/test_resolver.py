@@ -30,6 +30,8 @@ class PlatformTests(unittest.TestCase):
             ('https://www.instagram.com/reel/abc/', 'instagram'),
             ('https://instagr.am/p/abc/', 'instagram'),
             ('https://www.tiktok.com/@user/video/123', 'tiktok'),
+            ('https://www.threads.com/@instagram/post/DQNCKbZjq-v', 'threads'),
+            ('https://www.threads.net/@instagram/post/DQNCKbZjq-v', 'threads'),
             ('https://x.com/user/status/123', 'x'),
             ('https://twitter.com/user/status/123', 'x'),
             ('https://t.co/abc', 'x'),
@@ -48,6 +50,7 @@ class PlatformTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertEqual(resolver.platform_for(url), expected)
         self.assertEqual(resolver.platform_label('facebook'), 'Facebook')
+        self.assertEqual(resolver.platform_label('threads'), 'Threads')
         self.assertEqual(resolver.platform_label('unknown'), 'Web media')
 
     def test_shared_media_page_hosts(self):
@@ -58,6 +61,8 @@ class PlatformTests(unittest.TestCase):
         self.assertFalse(resolver.is_shared_or_media_page('not a url'))
         # Media-page domains and their subdomains go straight to extraction.
         self.assertTrue(resolver.is_shared_or_media_page('https://vm.tiktok.com/abc/'))
+        self.assertTrue(resolver.is_shared_or_media_page('https://www.threads.com/@user/post/abc'))
+        self.assertTrue(resolver.is_shared_or_media_page('https://www.threads.net/@user/post/abc'))
         # Short-link/direct hosts try the direct-file HEAD path first and fall back to extraction.
         for url in ('https://i.imgur.com/abc.jpg', 'https://t.co/abc', 'https://pin.it/abc',
                     'https://fb.watch/abc/'):
@@ -76,6 +81,33 @@ class PlatformTests(unittest.TestCase):
             'https://other.social/@alice/123',
         ):
             self.assertFalse(resolver.is_mastodon_status(url))
+
+    def test_threads_post_links(self):
+        cases = [
+            ('https://www.threads.com/@instagram/post/DQNCKbZjq-v', 'DQNCKbZjq-v'),
+            ('https://www.threads.net/@user.name/post/abc_123/', 'abc_123'),
+            ('https://threads.com/@a/post/x/media', 'x'),
+            ('https://www.threads.com/@a/post/x?xmt=abc#frag', None),
+            ('https://www.threads.com/@a/post/x/?xmt=abc', 'x'),
+            ('http://www.threads.com/@a/post/x', None),
+            ('https://user:pass@www.threads.com/@a/post/x', None),
+            ('https://www.threads.com:8443/@a/post/x', None),
+            ('https://www.threads.com/@a', None),
+            ('https://www.threads.com/p/x', None),
+            ('https://notthreads.com/@a/post/x', None),
+        ]
+        for url, expected in cases:
+            with self.subTest(url=url):
+                self.assertEqual(resolver.threads_post_code(url), expected)
+
+    def test_safe_https_media_url(self):
+        for url in ('https://instagram.fabb1-2.fna.fbcdn.net/v.mp4?sig=abc',
+                    'https://cdn.example.com/a.mp4'):
+            self.assertTrue(resolver.safe_https_media_url(url))
+        for url in ('http://cdn.example.com/a.mp4', 'https://user:pass@cdn.example.com/a.mp4',
+                    'https://cdn.example.com:8443/a.mp4', 'https://127.0.0.1/a.mp4',
+                    'https://localhost/a.mp4', 'https://cdn.example.com\\a', 'not a url', None):
+            self.assertFalse(resolver.safe_https_media_url(url))
 
     def test_safe_format_ids_and_names(self):
         for value in ('hd', 'http-2176', '137+140', 'a' * 64, 'a' * 64 + '+' + 'b' * 64):
