@@ -1,5 +1,40 @@
 # Facebook and Instagram Shortcut investigation — 21–22 December 2026
 
+## Update — 24 December 2026 (YouTube Short intermittent bot-check finding)
+
+The reported YouTube Short `https://youtube.com/shorts/mFNnA20hBc4?si=q67qJSKNAotJD3gi`
+failed in the web UI with `Failed` and “This source requires authentication, a
+private session, or cookies and is not supported.” Live Railway probes showed
+it was not permanently login-gated:
+
+- `POST /api/resolve` returned HTTP 200 `media` in 5.5 s: `platform:"youtube"`,
+  `source:"yt-dlp"`, `selected:"18"`, `ffmpeg:true`, duration 38 s, uploader
+  `Shivam Gupta`; format `18` labeled `360×480 · MP4 · 1.0 MB`
+  (`filesize:1080905`, not merged), plus merged/audio choices.
+- `POST /api/file` with `format_id:"18"`, `expected_name:"sharesave-youtube.mp4"`
+  and `expected_mime:"video/mp4"` returned HTTP 200 in 11.5 s:
+  `Content-Length: 1080905`, `X-ShareSave-Mime: video/mp4`,
+  `X-ShareSave-Name: sharesave-youtube.mp4`, and body prefix
+  `00000018667479706d703432` (`ftypmp42`), size 1,080,905 bytes.
+- A fresh local current-stack container (`yt-dlp 2026.12.12`, `yt-dlp-ejs
+  0.9.0`, Deno 2.9.10, FFmpeg) succeeded on 6 of 7 metadata attempts and 5 of 6
+  download attempts; failures returned `auth_required`. An instrumented
+  metadata failure captured YouTube's “Sign in to confirm you’re not a bot.
+  Use --cookies-from-browser or --cookies for the authentication.” stderr,
+  which previously matched the auth-required words.
+
+Commit `2cc7e35` maps `not a bot`, `captcha` and `bot check` stderr text to
+`platform_blocked` (“The platform is blocking requests from this server.”)
+before the auth matcher and adds a regression case. `PYTHONPYCACHEPREFIX=/private/tmp/sharesave-pycache sh deploy/release-check.sh`
+passed outside the sandbox (`30` Node tests, `230` Python tests, syntax checks,
+`git diff --check`). Railway deployment `ed38b42d-8a94-4122-b371-e6667005d1ca`
+observed `SUCCESS`; post-deploy `/healthz` returned HTTP 200 with all checks
+`ok`. Temporary probe response/body files and the local probe image were
+removed/cleaned up. No cookies, authentication, PO-token, player-client
+workaround or bot-check bypass was added; YouTube extraction remains
+intermittent/egress-dependent and final browser/Photos/Files saves remain
+unverified.
+
 ## Update — 23 December 2026 (Threads extraction added; YouTube bot-check finding)
 
 The operator reported that Facebook, Instagram, X and TikTok video worked from

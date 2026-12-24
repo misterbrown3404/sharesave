@@ -369,6 +369,33 @@ verified from the local network but not from the Railway deployment; YouTube
 remains best-effort and returned an honest auth-required error from Railway.
 Final browser/Photos/Files saves remain unverified by ShareSave.
 
+### Reported YouTube Short follow-up (24 December 2026)
+
+The operator reported `https://youtube.com/shorts/mFNnA20hBc4?si=q67qJSKNAotJD3gi`
+showing `Failed` with “This source requires authentication, a private session,
+or cookies and is not supported.” Live Railway probes on 24 December 2026
+showed this was intermittent bot-check behavior, not a permanent login gate:
+
+| Check | Result |
+| --- | --- |
+| Railway `POST /api/resolve` | HTTP 200 in 5.5 s: `kind:"media"`, `platform:"youtube"`, `source:"yt-dlp"`, `selected:"18"`, `ffmpeg:true`, duration 38 s, uploader `Shivam Gupta`; format `18` = `360×480 · MP4 · 1.0 MB` (`width:360`, `height:480`, `filesize:1080905`, `kind:"video"`, `requires_merge:false`), with merged/audio choices also listed. |
+| Railway `POST /api/file` (`format_id:"18"`, `expected_name:"sharesave-youtube.mp4"`, `expected_mime:"video/mp4"`) | HTTP 200 in 11.5 s: `Content-Length: 1080905`, `X-ShareSave-Mime: video/mp4`, `X-ShareSave-Name: sharesave-youtube.mp4`, body prefix `00000018667479706d703432` (`ftypmp42`), size 1,080,905 bytes. |
+| Local fresh current-stack container (`yt-dlp 2026.12.12`, `yt-dlp-ejs 0.9.0`, Deno 2.9.10, FFmpeg) | 6 of 7 metadata attempts (selected `18`) and 5 of 6 download attempts succeeded; failures returned `auth_required`. An instrumented metadata failure captured YouTube's “Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.” stderr. Successful downloads were 1,080,905 bytes `video/mp4` (`ftypmp42`). |
+
+`resolver.py` previously fell through to the `sign in`/`cookies` auth matcher
+for that bot-check string. Commit `2cc7e35` maps `not a bot`, `captcha` and
+`bot check` stderr text to `platform_blocked` (“The platform is blocking
+requests from this server.”) before the auth matcher and adds a regression case
+in `tests/test_resolver.py`. `PYTHONPYCACHEPREFIX=/private/tmp/sharesave-pycache sh deploy/release-check.sh`
+passed outside the sandbox (`30` Node tests, `230` Python tests, syntax checks,
+`git diff --check`). Railway deployment `ed38b42d-8a94-4122-b371-e6667005d1ca`
+observed `SUCCESS`; post-deploy `/healthz` returned HTTP 200 with all checks
+`ok`. Temporary probe response/body files and the local probe image were
+removed/cleaned up. No cookies, authentication, PO-token, player-client
+workaround or bot-check bypass was added; YouTube extraction remains
+intermittent/egress-dependent and final browser/Photos/Files saves remain
+unverified.
+
 ## Reproduce
 
 The probes used the same public URLs listed above through
