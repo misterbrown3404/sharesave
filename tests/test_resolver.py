@@ -132,6 +132,7 @@ class ErrorMappingTests(unittest.TestCase):
         cases = [
             ('ERROR: DRM protected stream', 'drm_protected', 422),
             ('ERROR: Sign in to confirm your age', 'auth_required', 422),
+            ("ERROR: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.", 'platform_blocked', 422),
             ('ERROR: This video is not available in your country', 'region_restricted', 422),
             ('ERROR: Your IP address is blocked by the platform', 'platform_blocked', 422),
             ('ERROR: Unsupported URL: https://example.com/', 'unsupported_source', 422),

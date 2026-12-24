@@ -214,6 +214,8 @@ def error_for_stderr(stderr):
     text = (stderr or '').lower()
     if any(word in text for word in ('widevine', 'playready', 'fairplay', 'drm-protected', 'has_drm', 'this video is drm', 'drm protected', 'drm-protected')):
         return ExtractionError('drm_protected', 'This media is DRM-protected and is not supported.')
+    if any(word in text for word in ('not a bot', 'captcha', 'bot check')):
+        return ExtractionError('platform_blocked', 'The platform is blocking requests from this server.')
     if any(word in text for word in (
         'login required', 'sign in', 'log in', 'cookies', 'authentication',
         'private video', 'private post', 'members-only', 'members only',
