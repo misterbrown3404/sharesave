@@ -450,6 +450,25 @@ extraction boundary or claiming new live evidence:
   browser/Photos/Files saves remain unverified by ShareSave, and all
   production gates remain open.
 
+### Operator-authorized YouTube link check (30 December 2026)
+
+After the 30 December UI/thumbnail change, the operator supplied an authorized
+public YouTube link (video id `FX1ER3RJEaU`, originally shared as a `youtu.be`
+URL with query parameters) and approved live verification. Results:
+
+| Check | Result |
+| --- | --- |
+| Public YouTube oEmbed from the local network | HTTP 200 with title, author and `i.ytimg.com` thumbnail URL; the video is public. |
+| Railway `POST /api/resolve` (`https://youtu.be/FX1ER3RJEaU?si=…`) | HTTP 422 `{"code":"platform_blocked","message":"The platform is blocking requests from this server."}` in 2.82 s, after canonicalization to `https://www.youtube.com/watch?v=FX1ER3RJEaU`. |
+| Railway `POST /api/thumbnail` for the video's `i.ytimg.com` thumbnail | HTTP 200 in 0.81 s, `image/jpeg`, 16,330 bytes, JPEG magic `ffd8ffe0`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`. |
+
+This confirms the new thumbnail proxy works live for the authorized video while
+YouTube extraction from the Railway egress is currently blocked by YouTube's
+bot check. No bypass (cookies, PO tokens, alternate clients, proxy rotation or
+retry evasion) was attempted or added. YouTube remains best-effort and
+egress-dependent on this deployment; final browser/Photos/Files saves remain
+unverified by ShareSave.
+
 ## Reproduce
 
 The probes used the same public URLs listed above through
