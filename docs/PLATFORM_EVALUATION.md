@@ -438,7 +438,11 @@ extraction boundary or claiming new live evidence:
   and early client disconnects.
 - Verification: deterministic mocked/fixture tests only (`244` Python tests,
   `32` Node tests, passing; `deploy/release-check.sh` passed outside the
-  sandbox). No new live YouTube resolve/download probe and no physical-device
+  sandbox). Commit `2e949ba` pushed to `main`; Railway deployment
+  `5da12a57-a879-49dd-a405-c3b64c08be34` observed `SUCCESS` and non-quota
+  static checks confirmed `/healthz`, `/api/ios/config` `360` option, strict
+  `img-src 'self' data:` CSP, `/ios` `360` copy and `sharesave-shell-v10`. No
+  new live YouTube resolve/download probe and no physical-device
   or browser E2E thumbnail UI check were performed for this change. The
   24 December 2026 live evidence and 23 December 2026 limitations above remain
   the latest live YouTube observations: YouTube is best-effort and
