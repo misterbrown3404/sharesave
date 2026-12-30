@@ -8,7 +8,7 @@ content, DRM and access-control bypasses are deliberately out of scope.
 import ipaddress
 import math
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 LIMIT_BYTES = 32 * 1024 * 1024
 MAX_CHOICES = 24
@@ -64,11 +64,16 @@ PLATFORM_DOMAINS = (
 MEDIA_PAGE_HOSTS = {
     'facebook.com', 'instagram.com', 'tiktok.com', 'threads.com',
     'threads.net', 'x.com', 'twitter.com', 'reddit.com', 'pinterest.com',
-    'mastodon.social', 'youtube.com', 'vimeo.com', 'dailymotion.com',
+    'mastodon.social', 'youtube.com', 'youtu.be', 'vimeo.com', 'dailymotion.com',
     'soundcloud.com', 'twitch.tv', 'streamable.com',
 }
 THREADS_POST_PATH_RE = re.compile(
     r'^/@[A-Za-z0-9._]{1,64}/post/([A-Za-z0-9_-]{1,64})(?:/media)?/?$')
+YOUTUBE_ID_RE = re.compile(r'^[A-Za-z0-9_-]{11}$')
+# Only these public image CDNs may be fetched through the same-origin
+# thumbnail proxy. The browser never receives a direct remote image URL and
+# CSP does not need to be relaxed.
+THUMBNAIL_DOMAINS = ('ytimg.com', 'img.youtube.com')
 
 
 class ExtractionError(Exception):
@@ -111,6 +116,66 @@ def is_shared_or_media_page(raw):
         return False
     host = (u.hostname or '').lower().rstrip('.')
     return any(_matches(host, domain) for domain in MEDIA_PAGE_HOSTS)
+
+
+def youtube_video_url(raw):
+    """Return the canonical single-video watch URL for a YouTube link.
+
+    Accepts watch, Shorts, youtu.be and embed links, ignores tracking and
+    playlist query parameters, and rejects playlists, channels, search and
+    live URLs before any extraction or network request.
+    """
+    try:
+        u = urlsplit(raw)
+    except (ValueError, TypeError):
+        raise ExtractionError('invalid_url', 'Use a single public YouTube video link.')
+    if (u.scheme != 'https' or u.username or u.password or u.port not in (None, 443) or
+            any(ord(c) < 33 or ord(c) == 127 for c in raw)):
+        raise ExtractionError('invalid_url', 'Use a single public HTTPS YouTube video link.')
+    host = (u.hostname or '').lower().rstrip('.')
+    if not (_matches(host, 'youtube.com') or _matches(host, 'youtu.be')):
+        raise ExtractionError('invalid_url', 'Use a single public YouTube video link.')
+    path = u.path or '/'
+    segments = [part for part in path.split('/') if part]
+    if _matches(host, 'youtu.be'):
+        if len(segments) == 1 and YOUTUBE_ID_RE.fullmatch(segments[0]):
+            return 'https://www.youtube.com/watch?v=' + segments[0]
+        raise ExtractionError('unsupported_source',
+                              'Use a single public YouTube video, Shorts, youtu.be or embed link.')
+    if not segments:
+        raise ExtractionError('unsupported_source',
+                              'Use a single public YouTube video, Shorts, youtu.be or embed link.')
+    first = segments[0]
+    if first == 'playlist':
+        raise ExtractionError('playlist_unsupported', 'Playlists are not supported; use a single media link.')
+    if first == 'live':
+        raise ExtractionError('live_unsupported', 'Live and upcoming streams are not supported.')
+    video_id = None
+    if first == 'watch' and len(segments) == 1:
+        values = parse_qs(u.query, keep_blank_values=True).get('v') or []
+        if len(values) == 1 and YOUTUBE_ID_RE.fullmatch(values[0]):
+            video_id = values[0]
+    elif first in ('shorts', 'embed') and len(segments) == 2:
+        if YOUTUBE_ID_RE.fullmatch(segments[1]):
+            video_id = segments[1]
+    elif first in ('channel', 'c', 'user', 'results') or first.startswith('@'):
+        raise ExtractionError('unsupported_source',
+                              'Channels, profiles and search pages are not supported; use a single video link.')
+    if not video_id:
+        raise ExtractionError('unsupported_source',
+                              'Use a single public YouTube video, Shorts, youtu.be or embed link.')
+    return 'https://www.youtube.com/watch?v=' + video_id
+
+
+def safe_thumbnail_url(url):
+    """Allow only public HTTPS thumbnail URLs on the configured image CDNs."""
+    if not safe_https_media_url(url):
+        return False
+    try:
+        host = (urlsplit(url).hostname or '').lower().rstrip('.')
+    except ValueError:
+        return False
+    return any(_matches(host, domain) for domain in THUMBNAIL_DOMAINS)
 
 
 def is_mastodon_status(raw):
@@ -347,6 +412,33 @@ def _choice(fmt, kind, merged_ext=None, selector=None, filesize=None):
     }
 
 
+def _thumbnail_url(data, platform):
+    candidates = []
+    raw_list = data.get('thumbnails')
+    if isinstance(raw_list, list):
+        for item in raw_list[:64]:
+            if not isinstance(item, dict):
+                continue
+            url = item.get('url')
+            if safe_thumbnail_url(url):
+                candidates.append((url, _int(item.get('width')) or 0, _int(item.get('height')) or 0))
+    direct = data.get('thumbnail')
+    if safe_thumbnail_url(direct):
+        candidates.append((direct, 0, 0))
+    if not candidates:
+        return None
+    def rank(item):
+        url, width, height = item
+        if 0 < width <= 1280:
+            bucket = (0, -width, url)
+        elif width > 1280:
+            bucket = (1, width, url)
+        else:
+            bucket = (2, 0, url)
+        return (bucket, platform or '')
+    return min(candidates, key=rank)[0]
+
+
 def _public_choice(choice, platform):
     return {
         'id': choice['id'], 'name': safe_name(platform, choice['ext']),
@@ -449,6 +541,7 @@ def normalize_metadata(data, ffmpeg_available=False, platform='generic', source=
         'title': title,
         'uploader': uploader,
         'duration': duration,
+        'thumbnail': _thumbnail_url(data, platform),
         'formats': [_public_choice(choice, platform) for choice in unique],
         'selected': selected,
         'ffmpeg': bool(ffmpeg_available),
@@ -463,7 +556,7 @@ def classify_extractor_error(stderr):
 def select_preferred_format(formats, prefer=None, selected=None, resolution=None, format=None):
     """Select one of the already-listed server formats for shortcut clients.
 
-    `resolution` accepts best, 1080, 720, 480, compact or audio; `format`
+    `resolution` accepts best, 1080, 720, 480, 360, compact or audio; `format`
     accepts auto, mp4, webm, m4a, mp3, ogg or related listed extensions.
     `prefer` (best/compact/audio) remains supported for older clients. The
     function never invents a format: when a preference has no matching listed
@@ -474,7 +567,7 @@ def select_preferred_format(formats, prefer=None, selected=None, resolution=None
     choices = [choice for choice in formats if isinstance(choice, dict) and choice.get('id')]
     if not choices:
         return None
-    allowed_resolutions = ('best', '1080', '720', '480', 'compact', 'audio')
+    allowed_resolutions = ('best', '1080', '720', '480', '360', 'compact', 'audio')
     preferred_resolution = str(resolution).lower() if resolution is not None else None
     if preferred_resolution not in allowed_resolutions:
         preferred_resolution = prefer if prefer in ('best', 'compact', 'audio') else 'best'
@@ -518,7 +611,7 @@ def select_preferred_format(formats, prefer=None, selected=None, resolution=None
         return pool[0]
 
     pool = choices[:]
-    if preferred_resolution in ('1080', '720', '480'):
+    if preferred_resolution in ('1080', '720', '480', '360'):
         video_pool = [choice for choice in pool
                       if choice.get('kind') in ('video', 'merged')
                       or positive_number(choice.get('height'))]

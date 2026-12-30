@@ -1,4 +1,4 @@
-# Platform evaluation — 18 December 2026
+# Platform evaluation — 18 December 2026 (updated 30 December 2026)
 
 This record evaluates authorized public-media extraction through the ShareSave
 resolver. It is point-in-time evidence from live metadata and limited download
@@ -395,6 +395,56 @@ removed/cleaned up. No cookies, authentication, PO-token, player-client
 workaround or bot-check bypass was added; YouTube extraction remains
 intermittent/egress-dependent and final browser/Photos/Files saves remain
 unverified.
+
+### YouTube/media presentation and thumbnail proxy (30 December 2026)
+
+This change adds product-quality YouTube/media handling without changing the
+extraction boundary or claiming new live evidence:
+
+- `resolver.youtube_video_url` accepts HTTPS `youtube.com` watch/Shorts/embed
+  URLs and `youtu.be` links (11-character video ID), strips tracking/playlist
+  query parameters, canonicalizes to `https://www.youtube.com/watch?v=<id>`,
+  and rejects playlists, live/upcoming streams, channels, profiles, search,
+  extra paths, credentials, custom ports and non-HTTPS links before any
+  network request. `ytdlp.py` canonicalizes YouTube URLs before metadata and
+  download; extraction remains the generic yt-dlp path (no YouTube-specific
+  extractor, no cookies, PO tokens, alternate player clients, proxies, retry
+  evasion or bot-check bypass).
+- `resolver` exposes a sanitized `thumbnail` only when metadata lists a safe
+  public HTTPS URL on allowlisted image CDNs (`ytimg.com`, `img.youtube.com`),
+  preferring a listed width at or below 1280 px. The browser fetches it via
+  the bounded same-origin `POST /api/thumbnail` proxy and converts the image
+  blob to a `data:` URL, so CSP remains `img-src 'self' data:` and remote
+  image URLs are never placed in the DOM. The proxy validates the host
+  allowlist, public DNS answers and pinned TLS, follows no redirects, requires
+  identity encoding and an unambiguous `Content-Length` if present, enforces
+  an 8-second deadline and 2 MiB cap, accepts only JPEG/PNG/WebP/GIF MIME, runs
+  full structural image validation (no pixel decoding), releases quota leases
+  on every path and returns `no-store`/`nosniff`.
+- UI: media cards display title, uploader, formatted duration, platform/source
+  and thumbnail placeholder/loaded image; the format selector is grouped into
+  video / merged / audio (`groupFormats`, omitting empty groups and preserving
+  unknown kinds honestly); failure states show guidance for `platform_blocked`,
+  `auth_required`, `region_restricted`, `playlist_unsupported`,
+  `live_unsupported`, `no_downloadable_formats`, `ffmpeg_required`,
+  `extractor_unavailable`, `unsupported_source`, `unavailable` and
+  `file_too_large`; `360` was added to resolution preferences. No synthetic
+  formats or transcoding were added; audio-only still selects only listed
+  formats.
+- Hardening: `/api/file` media staging now validates the extractor result
+  shape, tempdir containment, regular non-symlink file, actual size against
+  the reported size and 32 MiB limit, and routes streaming/cleanup through a
+  shared idempotent cleanup that also runs on staging failures, stream aborts
+  and early client disconnects.
+- Verification: deterministic mocked/fixture tests only (`244` Python tests,
+  `32` Node tests, passing; `deploy/release-check.sh` passed outside the
+  sandbox). No new live YouTube resolve/download probe and no physical-device
+  or browser E2E thumbnail UI check were performed for this change. The
+  24 December 2026 live evidence and 23 December 2026 limitations above remain
+  the latest live YouTube observations: YouTube is best-effort and
+  egress-dependent from Railway, `platform_blocked` is reported honestly, final
+  browser/Photos/Files saves remain unverified by ShareSave, and all
+  production gates remain open.
 
 ## Reproduce
 

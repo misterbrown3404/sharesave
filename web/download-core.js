@@ -138,6 +138,9 @@ export function createJob({ url, trigger = 'input', shared = false, id = null, n
     platform_label: null,
     uploader: null,
     duration: null,
+    thumbnail: null,
+    thumbnailSrc: null,
+    thumbnailState: 'idle',
     formats: null,
     options: null,
     needsChoice: false,
@@ -181,6 +184,28 @@ export function transition(job, next, patch = {}, now = Date.now()) {
   job.state = next;
   job.updatedAt = now;
   return job;
+}
+
+export const FORMAT_GROUPS = Object.freeze([
+  Object.freeze({ kind: 'video', label: 'Video with audio · single file' }),
+  Object.freeze({ kind: 'merged', label: 'Video + audio · merged on server' }),
+  Object.freeze({ kind: 'audio', label: 'Audio only' }),
+  Object.freeze({ kind: 'other', label: 'Other listed formats' }),
+]);
+
+// Keep the server's listed formats verbatim but group them for a clearer
+// selector. Empty groups are omitted; unknown kinds still appear honestly.
+export function groupFormats(formats = []) {
+  const list = Array.isArray(formats) ? formats.filter(f => f && typeof f === 'object' && f.id) : [];
+  const known = new Set(['video', 'merged', 'audio']);
+  const groups = [];
+  for (const group of FORMAT_GROUPS) {
+    const items = group.kind === 'other'
+      ? list.filter(f => !known.has(f.kind))
+      : list.filter(f => f.kind === group.kind);
+    if (items.length) groups.push({ kind: group.kind, label: group.label, formats: items });
+  }
+  return groups;
 }
 
 export function applyFormat(job, format) {

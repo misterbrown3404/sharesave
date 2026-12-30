@@ -19,6 +19,9 @@ import resolver, ytdlp, shortcuts, observability
 ROOT=Path(__file__).parent/'web'
 LIMIT=32*1024*1024
 MAX_REQUEST_BODY=64*1024
+MAX_THUMBNAIL_BYTES=2*1024*1024
+THUMBNAIL_DEADLINE=8
+THUMBNAIL_MIMES={'image/jpeg','image/png','image/webp','image/gif'}
 DEADLINE=45
 SOCKET_TIMEOUT=12
 DNS_WORKERS=4
@@ -83,10 +86,13 @@ class FileInput(Input):
     expected_size: Optional[int]=Field(default=None,ge=0,le=LIMIT)
     format_id: Optional[str]=Field(default=None,max_length=160)
 
+class ThumbnailInput(Input):
+    url: str=Field(min_length=8,max_length=4096)
+
 class ShortcutInput(Input):
     format_id: Optional[str]=Field(default=None,max_length=160)
     prefer: Optional[str]=Field(default=None,pattern=r'^(best|compact|audio)$')
-    resolution: Optional[str]=Field(default=None,pattern=r'^(best|1080|720|480|compact|audio)$')
+    resolution: Optional[str]=Field(default=None,pattern=r'^(best|1080|720|480|360|compact|audio)$')
     format: Optional[str]=Field(default=None,pattern=r'^(auto|mp4|webm|m4a|mp3|ogg|oga|mov|wav|flac)$')
     idempotency_key: Optional[str]=Field(default=None,min_length=1,max_length=64,pattern=r'^[A-Za-z0-9._:-]+$')
     async_mode: bool=Field(default=False,alias='async')
@@ -220,6 +226,104 @@ def source(raw,method,deadline=None,max_redirects=5):
             if time.monotonic()>=deadline:raise HTTPException(504,'Source request timed out.')
             raise HTTPException(502,'Unable to reach the source or read its file information.')
 
+class CleanupStreamingResponse(StreamingResponse):
+    """Ensure cleanup runs even if the client disconnects before streaming starts."""
+    def __init__(self,content,cleanup,**kwargs):
+        super().__init__(content,**kwargs)
+        self._cleanup=cleanup
+    async def __call__(self,scope,receive,send):
+        try:
+            await super().__call__(scope,receive,send)
+        finally:
+            self._cleanup()
+
+def thumbnail_error(status,code,message):
+    return HTTPException(status,detail={'code':code,'message':message})
+
+def thumbnail_bytes(raw,deadline):
+    if not resolver.safe_thumbnail_url(raw):
+        raise thumbnail_error(400,'invalid_url','Use an allowlisted public HTTPS thumbnail link.')
+    try:
+        host,ip,path=destination(raw,deadline)
+    except TimeoutError:
+        raise thumbnail_error(504,'timeout','Thumbnail request timed out.')
+    try:
+        conn=PinnedHTTPS(host,ip,deadline)
+    except TimeoutError:
+        raise thumbnail_error(504,'timeout','Thumbnail request timed out.')
+    try:
+        conn.request('GET',path,headers={'User-Agent':'ShareSave/0.1','Accept':'image/*','Accept-Encoding':'identity','Connection':'close'})
+        conn.refresh_timeout()
+        r=conn.getresponse()
+        remaining(deadline)
+        if r.status!=200:
+            raise thumbnail_error(502,'upstream_error','The thumbnail source did not return an image.')
+        if (r.getheader('Content-Encoding','identity') or 'identity').lower()!='identity':
+            raise thumbnail_error(422,'invalid_media','Compressed thumbnail transfers are not supported.')
+        lengths=r.msg.get_all('Content-Length') if hasattr(r,'msg') else None
+        if lengths and len(lengths)!=1:
+            raise thumbnail_error(502,'upstream_error','Ambiguous thumbnail response length.')
+        rawlen=r.getheader('Content-Length')
+        declared=None
+        if rawlen is not None:
+            if not re.fullmatch(r'[0-9]+',rawlen):
+                raise thumbnail_error(502,'upstream_error','Invalid thumbnail response length.')
+            declared=int(rawlen)
+            if declared<=0:
+                raise thumbnail_error(422,'invalid_media','The thumbnail response was empty.')
+            if declared>MAX_THUMBNAIL_BYTES:
+                raise thumbnail_error(413,'file_too_large','The thumbnail exceeds the 2 MiB limit.')
+        chunks=[];total=0
+        try:
+            if declared is not None:
+                left=declared
+                while left:
+                    if time.monotonic()>=deadline:raise TimeoutError()
+                    conn.refresh_timeout()
+                    chunk=r.read(min(65536,left))
+                    if not chunk:raise thumbnail_error(502,'upstream_error','Incomplete thumbnail response.')
+                    chunks.append(chunk);left-=len(chunk)
+                total=declared
+            else:
+                while True:
+                    if time.monotonic()>=deadline:raise TimeoutError()
+                    conn.refresh_timeout()
+                    chunk=r.read(min(65536,MAX_THUMBNAIL_BYTES+1-total))
+                    if not chunk:break
+                    total+=len(chunk)
+                    if total>MAX_THUMBNAIL_BYTES:
+                        raise thumbnail_error(413,'file_too_large','The thumbnail exceeds the 2 MiB limit.')
+                    chunks.append(chunk)
+        except HTTPException:raise
+        except TimeoutError:
+            if time.monotonic()>=deadline:raise thumbnail_error(504,'timeout','Thumbnail request timed out.')
+            raise thumbnail_error(502,'upstream_error','Unable to read the thumbnail.')
+        except (OSError,http.client.HTTPException):
+            if time.monotonic()>=deadline:raise thumbnail_error(504,'timeout','Thumbnail request timed out.')
+            raise thumbnail_error(502,'upstream_error','Unable to read the thumbnail.')
+        mime=(r.getheader('Content-Type') or '').split(';')[0].strip().lower()
+        if mime not in THUMBNAIL_MIMES:
+            raise thumbnail_error(422,'unsupported_container','The thumbnail response is not a supported image.')
+        data=b''.join(chunks)
+        if not data:
+            raise thumbnail_error(422,'invalid_media','The thumbnail response was empty.')
+        try:
+            verify_prefix(mime,data,True)
+            check=stream_verifier(data,mime,len(data))
+            if check:
+                check(b'',final=True)
+        except ValueError:
+            raise thumbnail_error(422,'invalid_media','The thumbnail did not pass image validation.')
+        return mime,data
+    except HTTPException:raise
+    except TimeoutError:
+        raise thumbnail_error(504,'timeout','Thumbnail request timed out.')
+    except (OSError,http.client.HTTPException,ValueError,TypeError):
+        if time.monotonic()>=deadline:raise thumbnail_error(504,'timeout','Thumbnail request timed out.')
+        raise thumbnail_error(502,'upstream_error','Unable to reach the thumbnail source.')
+    finally:
+        conn.close()
+
 def peer_of(request):
     return client_key(request,TRUSTED_PROXIES,TRUSTED_CLIENT_HEADER)
 
@@ -305,6 +409,11 @@ def resolve_media_page(raw,deadline):
         raise resolver_error(error)
 
 def resolve_url(raw,deadline):
+    try:
+        if resolver.platform_for(raw)=='youtube':
+            raw=resolver.youtube_video_url(raw)
+    except resolver.ExtractionError as error:
+        raise resolver_error(error)
     try:destination(raw,deadline)
     except TimeoutError:raise HTTPException(504,'Source request timed out.')
     if resolver.is_mastodon_status(raw):
@@ -335,6 +444,17 @@ def inspect(data:Input,request:Request):
         c,r,meta=source(data.url,'HEAD',deadline);c.close();return meta
     finally:release(token)
 
+@app.post('/api/thumbnail')
+def thumbnail(data:ThumbnailInput,request:Request):
+    token=acquire(request)
+    deadline=time.monotonic()+THUMBNAIL_DEADLINE
+    try:
+        mime,image=thumbnail_bytes(data.url,deadline)
+    finally:release(token)
+    return StreamingResponse(iter([image]),media_type=mime,headers={
+        'Content-Length':str(len(image)),'Cache-Control':'no-store',
+        'X-Content-Type-Options':'nosniff'})
+
 def verify_local_file(path,mime,size):
     with open(path,'rb') as handle:
         prefix=handle.read(min(512,size))
@@ -360,8 +480,28 @@ def media_file(data,request,token,deadline):
             item=ytdlp.download(data.url,data.format_id,deadline,resolve_public_proxy,platform=info['platform'])
         except resolver.ExtractionError as error:
             raise resolver_error(error)
-        tempdir=item['tempdir'];path=Path(item['path'])
-        meta={'name':item['name'],'host':urlsplit(data.url).hostname or 'media','size':item['size'],'mime':item['mime']}
+        tempdir=item.get('tempdir') if isinstance(item,dict) else None
+        if not isinstance(item,dict) or not isinstance(tempdir,str) or not tempdir or not isinstance(item.get('path'),str):
+            raise resolver_error(resolver.ExtractionError('extraction_failed','The extractor did not return a staged media file.'))
+        name=item.get('name');mime=item.get('mime');size=item.get('size')
+        if not isinstance(name,str) or not isinstance(mime,str) or not isinstance(size,int) or isinstance(size,bool) or size<0:
+            raise resolver_error(resolver.ExtractionError('extraction_failed','The extractor returned incomplete media metadata.'))
+        try:
+            root=Path(tempdir).resolve();raw=Path(item['path']);target=raw.resolve()
+            target.relative_to(root)
+        except (OSError,ValueError):
+            raise resolver_error(resolver.ExtractionError('extraction_failed','The extractor returned an unexpected staged file layout.'))
+        if raw.is_symlink() or not target.is_file():
+            raise resolver_error(resolver.ExtractionError('extraction_failed','The extractor did not stage a regular media file.'))
+        path=target
+        try:actual_size=path.stat().st_size
+        except OSError:
+            raise resolver_error(resolver.ExtractionError('extraction_failed','The staged media file could not be read.'))
+        if actual_size>LIMIT:
+            raise resolver_error(resolver.ExtractionError('file_too_large','The media exceeds the 32 MiB limit.'))
+        if actual_size<=0 or actual_size!=size:
+            raise resolver_error(resolver.ExtractionError('extraction_failed','The staged media file did not match its reported size.'))
+        meta={'name':name,'host':urlsplit(data.url).hostname or 'media','size':size,'mime':mime}
         # Extractor sizes are advisory (HLS/merged output size can differ after remux).
         if ((data.expected_name is not None and data.expected_name!=meta['name']) or
             (data.expected_mime is not None and data.expected_mime!=meta['mime'])):
@@ -376,6 +516,13 @@ def media_file(data,request,token,deadline):
         if tempdir:shutil.rmtree(tempdir,ignore_errors=True)
         release(token)
         raise
+    cleanup_lock=threading.Lock();cleaned=[False]
+    def cleanup():
+        with cleanup_lock:
+            if cleaned[0]:return
+            cleaned[0]=True
+        if tempdir:shutil.rmtree(tempdir,ignore_errors=True)
+        release(token)
     def stream_file():
         try:
             with open(path,'rb') as handle:
@@ -384,9 +531,13 @@ def media_file(data,request,token,deadline):
                     if not chunk:break
                     yield chunk
         finally:
-            shutil.rmtree(tempdir,ignore_errors=True)
-            release(token)
-    return StreamingResponse(stream_file(),media_type='application/octet-stream',headers={'Content-Length':str(meta['size']),'Content-Disposition':"attachment; filename*=UTF-8''"+quote(meta['name']),'X-ShareSave-Name':quote(meta['name'],safe=''),'X-ShareSave-Mime':meta['mime'],'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
+            cleanup()
+    headers={'Content-Length':str(meta['size']),'Content-Disposition':"attachment; filename*=UTF-8''"+quote(meta['name']),'X-ShareSave-Name':quote(meta['name'],safe=''),'X-ShareSave-Mime':meta['mime'],'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}
+    try:
+        return CleanupStreamingResponse(stream_file(),cleanup,media_type='application/octet-stream',headers=headers)
+    except Exception:
+        cleanup()
+        raise
 
 @app.post('/api/file')
 def file(data:FileInput,request:Request):
@@ -428,6 +579,14 @@ def file(data:FileInput,request:Request):
             raise HTTPException(502,'Unable to read the source file.')
         except Exception:c.close();raise
     except Exception:release(token);raise
+    cleanup_lock=threading.Lock();cleaned=[False]
+    def cleanup():
+        with cleanup_lock:
+            if cleaned[0]:return
+            cleaned[0]=True
+        try:c.close()
+        except OSError:pass
+        release(token)
     def stream():
         held=b''
         try:
@@ -451,9 +610,10 @@ def file(data:FileInput,request:Request):
                 try:check_stream(b'',final=True)
                 except ValueError as error:raise IOError(str(error))
                 if held:yield held
-        finally:c.close();release(token)
-    try:return StreamingResponse(stream(),media_type='application/octet-stream',headers={'Content-Length':str(meta['size']),'Content-Disposition':"attachment; filename*=UTF-8''"+quote(meta['name']),'X-ShareSave-Name':quote(meta['name'],safe=''),'X-ShareSave-Mime':meta['mime'],'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
-    except Exception:c.close();release(token);raise
+        finally:cleanup()
+    headers={'Content-Length':str(meta['size']),'Content-Disposition':"attachment; filename*=UTF-8''"+quote(meta['name']),'X-ShareSave-Name':quote(meta['name'],safe=''),'X-ShareSave-Mime':meta['mime'],'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}
+    try:return CleanupStreamingResponse(stream(),cleanup,media_type='application/octet-stream',headers=headers)
+    except Exception:cleanup();raise
 
 def shortcut_http_error(error):
     detail=error.detail
@@ -843,7 +1003,7 @@ def ios_config():
         'api_endpoint':'/api/shortcut/download','method':'POST','async_supported':True,
         'recommended_mode':'async','poll_after_ms':2000,'max_poll_attempts':30,
         'prefer_options':['best','compact','audio'],'format_id_supported':True,
-        'resolution_options':['best','1080','720','480','compact','audio'],
+        'resolution_options':['best','1080','720','480','360','compact','audio'],
         'format_options':['auto','mp4','webm','m4a','mp3','ogg'],
         'idempotency_key_supported':True,'staging_progress_supported':True,
         'link_ttl_seconds':shortcuts.link_ttl(),'max_bytes':LIMIT,

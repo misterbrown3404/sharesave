@@ -26,6 +26,7 @@ class ObservabilityUnitTests(unittest.TestCase):
             '/share': '/share',
             '/healthz': '/healthz',
             '/api/resolve': '/api/resolve',
+            '/api/thumbnail': '/api/thumbnail',
             '/api/shortcut/download': '/api/shortcut/download',
             '/api/shortcut/job/job-secret-id': '/api/shortcut/job/{job_id}',
             '/api/shortcut/file/token-secret/file-name.txt': '/api/shortcut/file/{token}/{filename}',

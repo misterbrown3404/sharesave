@@ -17,7 +17,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   saveDestination: 'browser',
 });
 
-export const RESOLUTIONS = Object.freeze(['best', '1080', '720', '480', 'compact', 'audio']);
+export const RESOLUTIONS = Object.freeze(['best', '1080', '720', '480', '360', 'compact', 'audio']);
 export const FORMATS = Object.freeze(['auto', 'mp4', 'webm', 'm4a', 'mp3', 'ogg']);
 
 function bool(value, fallback) {

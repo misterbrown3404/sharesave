@@ -1114,4 +1114,230 @@ class Tests(unittest.TestCase):
         with server.quotas.transaction() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
 
+    def test_resolve_youtube_canonicalizes_and_rejects_unsupported_early(self):
+        info=self.media_info()
+        info.update({'platform':'youtube','platform_label':'YouTube',
+                     'thumbnail':'https://i.ytimg.com/vi/mFNnA20hBc4/hqdefault.jpg'})
+        with patch('server.destination',return_value=('www.youtube.com','93.184.216.34','/')) as dest, \
+                patch('server.ytdlp.find_ytdlp',return_value='/venv/bin/yt-dlp'), \
+                patch('server.ytdlp.metadata',return_value=info) as metadata:
+            res=TestClient(server.app).post('/api/resolve',json={'url':'https://youtube.com/shorts/mFNnA20hBc4?si=tracking'})
+        self.assertEqual(res.status_code,200,res.text)
+        self.assertEqual(res.json()['thumbnail'],info['thumbnail'])
+        self.assertEqual(res.json()['title'],'Clip')
+        self.assertEqual(res.json()['uploader'],'Uploader')
+        canonical='https://www.youtube.com/watch?v=mFNnA20hBc4'
+        self.assertEqual(metadata.call_args.args[0],canonical)
+        self.assertEqual(dest.call_args.args[0],canonical)
+        for url,code in [
+            ('https://www.youtube.com/playlist?list=PL123','playlist_unsupported'),
+            ('https://www.youtube.com/live/mFNnA20hBc4','live_unsupported'),
+            ('https://www.youtube.com/channel/UC123','unsupported_source'),
+            ('https://www.youtube.com/shorts/not-an-id','unsupported_source'),
+        ]:
+            with self.subTest(url=url):
+                with patch('server.destination') as dest, patch('server.resolve_media_page') as media:
+                    res=TestClient(server.app).post('/api/resolve',json={'url':url})
+                self.assertEqual(res.status_code,422)
+                self.assertEqual(res.json()['detail']['code'],code)
+                dest.assert_not_called()
+                media.assert_not_called()
+
+    def thumbnail_connection(self,payload=b'',headers=None,status=200,chunk_size=None,duplicate_length=False):
+        con=MagicMock();r=con.getresponse.return_value;r.status=status
+        values={'Content-Type':'image/jpeg','Content-Length':str(len(payload))}
+        if headers is not None:values.update(headers)
+        r.getheader.side_effect=lambda key,default=None:values.get(key,default)
+        def get_all(key):
+            if key!='Content-Length' or values.get(key) is None:return None
+            return [values[key],values[key]] if duplicate_length else [values[key]]
+        r.msg.get_all.side_effect=get_all
+        stream=io.BytesIO(payload)
+        if chunk_size:
+            def read(amount=-1):
+                limit=min(amount if amount and amount>0 else chunk_size,chunk_size)
+                return stream.read(limit)
+        else:
+            def read(amount=-1):return stream.read(amount)
+        r.read.side_effect=read
+        return con
+
+    def thumbnail_url(self):return 'https://i.ytimg.com/vi/mFNnA20hBc4/hqdefault.jpg'
+
+    def test_thumbnail_proxy_serves_validated_images_and_releases_lease(self):
+        for mime,payload in [
+            ('image/jpeg',make_jpeg(b'abc')),
+            ('image/png',make_png()),
+            ('image/gif',make_gif()),
+            ('image/webp',make_webp()),
+        ]:
+            with self.subTest(mime=mime):
+                con=self.thumbnail_connection(payload,{'Content-Type':mime})
+                with patch('server.destination',return_value=('i.ytimg.com','93.184.216.34','/vi/x/hqdefault.jpg')), \
+                        patch('server.PinnedHTTPS',return_value=con) as pinned:
+                    res=TestClient(server.app).post('/api/thumbnail',json={'url':self.thumbnail_url()})
+                self.assertEqual(res.status_code,200,res.text)
+                self.assertEqual(res.content,payload)
+                self.assertEqual(res.headers['content-type'],mime)
+                self.assertEqual(res.headers['content-length'],str(len(payload)))
+                self.assertEqual(res.headers['cache-control'],'no-store')
+                self.assertEqual(res.headers['x-content-type-options'],'nosniff')
+                con.close.assert_called_once()
+                pinned.assert_called_once()
+                with server.quotas.transaction() as db:
+                    self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+        # An undeclared length is still read with the 2 MiB cap.
+        payload=make_png()
+        con=self.thumbnail_connection(payload,{'Content-Type':'image/png','Content-Length':None},chunk_size=3)
+        with patch('server.destination',return_value=('i.ytimg.com','93.184.216.34','/vi/x/hqdefault.jpg')), \
+                patch('server.PinnedHTTPS',return_value=con):
+            res=TestClient(server.app).post('/api/thumbnail',json={'url':self.thumbnail_url()})
+        self.assertEqual(res.status_code,200,res.text)
+        self.assertEqual(res.content,payload)
+        con.close.assert_called_once()
+
+    def test_thumbnail_proxy_rejects_non_allowlisted_and_private_sources(self):
+        invalid=[
+            'http://i.ytimg.com/vi/x/hqdefault.jpg',
+            'https://evil.example/vi/x/hqdefault.jpg',
+            'https://i.ytimg.com.evil.example/vi/x/hqdefault.jpg',
+            'https://user:pass@i.ytimg.com/vi/x/hqdefault.jpg',
+            'https://i.ytimg.com:8443/vi/x/hqdefault.jpg',
+            'https://127.0.0.1/vi/x/hqdefault.jpg',
+            'https://localhost/vi/x/hqdefault.jpg',
+            ' https://i.ytimg.com/vi/x/hqdefault.jpg',
+        ]
+        for url in invalid:
+            with self.subTest(url=url):
+                with patch('server.destination') as dest, patch('server.PinnedHTTPS') as pinned:
+                    res=TestClient(server.app).post('/api/thumbnail',json={'url':url})
+                self.assertEqual(res.status_code,400)
+                dest.assert_not_called()
+                pinned.assert_not_called()
+        with patch('server.socket.getaddrinfo',return_value=[(2,1,6,'',('127.0.0.1',443))]), \
+                patch('server.PinnedHTTPS') as pinned:
+            res=TestClient(server.app).post('/api/thumbnail',json={'url':self.thumbnail_url()})
+        self.assertEqual(res.status_code,400)
+        pinned.assert_not_called()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+
+    def test_thumbnail_proxy_enforces_type_signature_and_size_limits(self):
+        # Upstream status, encoding, type, signature and completeness errors.
+        con=self.thumbnail_connection(b'',status=404)
+        with patch('server.destination',return_value=('i.ytimg.com','93.184.216.34','/')),patch('server.PinnedHTTPS',return_value=con):
+            res=TestClient(server.app).post('/api/thumbnail',json={'url':self.thumbnail_url()})
+        self.assertEqual(res.status_code,502);self.assertEqual(res.json()['detail']['code'],'upstream_error');con.close.assert_called_once()
+        cases=[
+            ({'Content-Encoding':'gzip'},b'abc',422,'invalid_media'),
+            ({'Content-Type':'text/html'},b'<html>not image</html>',422,'unsupported_container'),
+            ({'Content-Type':'image/png'},b'<html>not png</html>',422,'invalid_media'),
+            ({'Content-Type':'image/png'},b'\x89PNG\r\n\x1a\n',422,'invalid_media'),  # incomplete PNG
+            ({'Content-Type':'image/jpeg'},b'\xff\xd8\xff\xd9',422,'invalid_media'),  # no frame
+            ({'Content-Type':'image/png','Content-Length':None},b'',422,'invalid_media'),
+            ({'Content-Type':'image/png','Content-Length':'0'},b'',422,'invalid_media'),
+            ({'Content-Type':'image/png','Content-Length':'abc'},b'',502,'upstream_error'),
+        ]
+        for headers,body,status,code in cases:
+            with self.subTest(headers=headers,body=body):
+                con=self.thumbnail_connection(body,headers)
+                with patch('server.destination',return_value=('i.ytimg.com','93.184.216.34','/')),patch('server.PinnedHTTPS',return_value=con):
+                    res=TestClient(server.app).post('/api/thumbnail',json={'url':self.thumbnail_url()})
+                self.assertEqual(res.status_code,status,res.text)
+                self.assertEqual(res.json()['detail']['code'],code)
+                con.close.assert_called_once()
+        con=self.thumbnail_connection(b'abc',duplicate_length=True)
+        with patch('server.destination',return_value=('i.ytimg.com','93.184.216.34','/')),patch('server.PinnedHTTPS',return_value=con):
+            res=TestClient(server.app).post('/api/thumbnail',json={'url':self.thumbnail_url()})
+        self.assertEqual(res.status_code,502)
+        self.assertEqual(res.json()['detail']['code'],'upstream_error')
+        # Declared and undeclared oversized responses are rejected without buffering unbounded data.
+        with patch.object(server,'MAX_THUMBNAIL_BYTES',10):
+            con=self.thumbnail_connection(b'x'*11,{'Content-Type':'image/png'})
+            with patch('server.destination',return_value=('i.ytimg.com','93.184.216.34','/')),patch('server.PinnedHTTPS',return_value=con):
+                res=TestClient(server.app).post('/api/thumbnail',json={'url':self.thumbnail_url()})
+            self.assertEqual(res.status_code,413);self.assertEqual(res.json()['detail']['code'],'file_too_large');con.close.assert_called_once()
+            con=self.thumbnail_connection(b'x'*11,{'Content-Type':'image/png','Content-Length':None})
+            with patch('server.destination',return_value=('i.ytimg.com','93.184.216.34','/')),patch('server.PinnedHTTPS',return_value=con):
+                res=TestClient(server.app).post('/api/thumbnail',json={'url':self.thumbnail_url()})
+            self.assertEqual(res.status_code,413);self.assertEqual(res.json()['detail']['code'],'file_too_large');con.close.assert_called_once()
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+
+    def test_thumbnail_proxy_timeouts_and_quota_errors(self):
+        from quotas import QuotaExceeded
+        with patch('server.destination',side_effect=TimeoutError()):
+            with self.assertRaises(HTTPException) as ctx:
+                server.thumbnail_bytes(self.thumbnail_url(),time.monotonic()+1)
+        self.assertEqual(ctx.exception.status_code,504)
+        self.assertEqual(ctx.exception.detail['code'],'timeout')
+        with patch.object(server.quotas,'acquire',side_effect=QuotaExceeded('Too many requests. Try again in a minute.')):
+            res=TestClient(server.app).post('/api/thumbnail',json={'url':self.thumbnail_url()})
+        self.assertEqual(res.status_code,429)
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+        # Invalid request shape returns validation error without a lease.
+        res=TestClient(server.app).post('/api/thumbnail',json={})
+        self.assertEqual(res.status_code,422)
+
+    def test_media_file_rejects_unexpected_extractor_results_and_cleans_up(self):
+        info=self.media_info()
+        payload={'url':'https://www.facebook.com/share/v/abc/','format_id':'hd'}
+        outside=os.path.join(self.tempdir.name,'outside.mp4')
+        with open(outside,'wb') as handle:handle.write(b'\x00\x00\x00\x18ftypmp42'+b'\x00'*8)
+        for kind in ('not-a-dict','outside','symlink','size-mismatch','bool-size','missing-path','missing-mime','too-large'):
+            with self.subTest(kind=kind):
+                base=tempfile.mkdtemp(prefix='sharesave-test-media-')
+                work=os.path.join(base,'work');os.mkdir(work)
+                real=os.path.join(work,'download.mp4')
+                with open(real,'wb') as handle:handle.write(b'\x00\x00\x00\x18ftypmp42'+b'\x00'*8)
+                item={'tempdir':base,'path':real,'name':'x.mp4','mime':'video/mp4','size':20}
+                limit=server.LIMIT
+                if kind=='not-a-dict':item='not-a-dict'
+                elif kind=='outside':item['path']=outside
+                elif kind=='symlink':
+                    link=os.path.join(work,'link.mp4');os.symlink(outside,link);item['path']=link
+                elif kind=='size-mismatch':item['size']=19
+                elif kind=='bool-size':item['size']=True
+                elif kind=='missing-path':item.pop('path')
+                elif kind=='missing-mime':item.pop('mime')
+                elif kind=='too-large':limit=5
+                with patch.object(server,'LIMIT',limit), patch('server.ytdlp.metadata',return_value=info), \
+                        patch('server.ytdlp.download',return_value=item):
+                    res=TestClient(server.app).post('/api/file',json=payload)
+                self.assertEqual(res.status_code,422,res.text)
+                self.assertEqual(res.json()['detail']['code'],
+                                 'file_too_large' if kind=='too-large' else 'extraction_failed')
+                if isinstance(item,dict):self.assertFalse(os.path.exists(base))
+                else:shutil.rmtree(base,ignore_errors=True)
+                with server.quotas.transaction() as db:
+                    self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+
+    def test_media_file_client_disconnect_cleans_tempdir_and_lease(self):
+        info=self.media_info()
+        download=self.fake_media_download()
+        body=json.dumps({'url':'https://www.facebook.com/share/v/abc/','format_id':'hd'}).encode()
+        scope={'type':'http','asgi':{'version':'3.0','spec_version':'2.4'},'http_version':'1.1',
+               'method':'POST','scheme':'http','path':'/api/file','raw_path':b'/api/file',
+               'query_string':b'','root_path':'','headers':[(b'content-type',b'application/json')],
+               'client':('203.0.113.9',1234),'server':('testserver',80)}
+        async def run_request():
+            delivered=False
+            async def receive():
+                nonlocal delivered
+                if not delivered:
+                    delivered=True
+                    return {'type':'http.request','body':body,'more_body':False}
+                await asyncio.sleep(10)
+            async def send(message):
+                if message['type']=='http.response.body' and message.get('body'):
+                    raise OSError('client disconnected')
+            await asyncio.wait_for(server.app(scope,receive,send),timeout=3)
+        with patch('server.ytdlp.metadata',return_value=info), \
+                patch('server.ytdlp.download',side_effect=download):
+            with self.assertRaises(Exception):asyncio.run(run_request())
+        for path in self.media_tempdirs:self.assertFalse(os.path.exists(path))
+        with server.quotas.transaction() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM leases').fetchone()[0],0)
+
 if __name__=='__main__':unittest.main()

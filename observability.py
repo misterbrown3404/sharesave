@@ -21,6 +21,7 @@ EXACT_ROUTES = {
     '/api/resolve': '/api/resolve',
     '/api/file': '/api/file',
     '/api/mastodon': '/api/mastodon',
+    '/api/thumbnail': '/api/thumbnail',
     '/api/shortcut/download': '/api/shortcut/download',
     '/api/ios/config': '/api/ios/config',
     '/api/ops/metrics': '/api/ops/metrics',

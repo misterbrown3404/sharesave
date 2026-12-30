@@ -127,6 +127,82 @@ class PlatformTests(unittest.TestCase):
         self.assertIsNone(resolver.mime_for_ext('exe'))
 
 
+class YouTubeUrlTests(unittest.TestCase):
+    VIDEO_ID = 'mFNnA20hBc4'
+
+    def test_youtube_urls_normalize_to_single_watch_link(self):
+        canonical = 'https://www.youtube.com/watch?v=' + self.VIDEO_ID
+        cases = (
+            'https://www.youtube.com/watch?v=' + self.VIDEO_ID,
+            'https://youtube.com/watch?v=' + self.VIDEO_ID + '&si=tracking&list=PL123',
+            'https://m.youtube.com/watch?v=' + self.VIDEO_ID + '&t=42s',
+            'https://www.youtube.com/shorts/' + self.VIDEO_ID + '?si=tracking',
+            'https://youtube.com/shorts/' + self.VIDEO_ID + '/?feature=share',
+            'https://youtu.be/' + self.VIDEO_ID + '?si=tracking',
+            'https://www.youtube.com/embed/' + self.VIDEO_ID + '?start=1',
+            'https://www.youtube.com/embed/' + self.VIDEO_ID + '/',
+        )
+        for url in cases:
+            with self.subTest(url=url):
+                self.assertEqual(resolver.youtube_video_url(url), canonical)
+        self.assertTrue(resolver.is_shared_or_media_page('https://youtu.be/' + self.VIDEO_ID))
+
+    def test_youtube_unsupported_and_invalid_urls_are_rejected(self):
+        cases = (
+            ('https://www.youtube.com/playlist?list=PL123', 'playlist_unsupported'),
+            ('https://www.youtube.com/live/' + self.VIDEO_ID, 'live_unsupported'),
+            ('https://www.youtube.com/watch?v=' + self.VIDEO_ID + '&v=' + self.VIDEO_ID, 'unsupported_source'),
+            ('https://www.youtube.com/watch?v=short', 'unsupported_source'),
+            ('https://www.youtube.com/watch', 'unsupported_source'),
+            ('https://www.youtube.com/channel/UC123', 'unsupported_source'),
+            ('https://www.youtube.com/@creator', 'unsupported_source'),
+            ('https://www.youtube.com/c/creator', 'unsupported_source'),
+            ('https://www.youtube.com/user/creator', 'unsupported_source'),
+            ('https://www.youtube.com/results?search_query=test', 'unsupported_source'),
+            ('https://www.youtube.com/shorts/' + self.VIDEO_ID + '/extra', 'unsupported_source'),
+            ('https://youtu.be/' + self.VIDEO_ID + '/extra', 'unsupported_source'),
+            ('https://www.youtube.com/feed/subscriptions', 'unsupported_source'),
+            ('http://www.youtube.com/watch?v=' + self.VIDEO_ID, 'invalid_url'),
+            ('https://user:pass@www.youtube.com/watch?v=' + self.VIDEO_ID, 'invalid_url'),
+            ('https://www.youtube.com:8443/watch?v=' + self.VIDEO_ID, 'invalid_url'),
+            ('https://www.youtube.com/watch?v=' + self.VIDEO_ID + ' extra', 'invalid_url'),
+            ('https://youtube.com.evil.example/watch?v=' + self.VIDEO_ID, 'invalid_url'),
+            ('https://notyoutube.com/watch?v=' + self.VIDEO_ID, 'invalid_url'),
+            ('not a url', 'invalid_url'),
+            (None, 'invalid_url'),
+        )
+        for url, code in cases:
+            with self.subTest(url=url):
+                with self.assertRaises(resolver.ExtractionError) as ctx:
+                    resolver.youtube_video_url(url)
+                self.assertEqual(ctx.exception.code, code)
+
+    def test_safe_thumbnail_url_allowlist(self):
+        for url in (
+            'https://i.ytimg.com/vi/' + self.VIDEO_ID + '/hqdefault.jpg',
+            'https://i9.ytimg.com/vi/' + self.VIDEO_ID + '/hq720.jpg?sqp=abc&rs=def',
+            'https://img.youtube.com/vi/' + self.VIDEO_ID + '/0.jpg',
+        ):
+            with self.subTest(url=url):
+                self.assertTrue(resolver.safe_thumbnail_url(url))
+        for url in (
+            'http://i.ytimg.com/vi/x/hqdefault.jpg',
+            'https://evil.example/hqdefault.jpg',
+            'https://i.ytimg.com.evil.example/hqdefault.jpg',
+            'https://notytimg.com/hqdefault.jpg',
+            'https://user:pass@i.ytimg.com/vi/x/hqdefault.jpg',
+            'https://i.ytimg.com:8443/vi/x/hqdefault.jpg',
+            'https://127.0.0.1/hqdefault.jpg',
+            'https://localhost/hqdefault.jpg',
+            'https://i.ytimg.com\\x.jpg',
+            'https://i.ytimg.com/vi/x/hqdefault.jpg\n',
+            'not a url',
+            None,
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(resolver.safe_thumbnail_url(url))
+
+
 class ErrorMappingTests(unittest.TestCase):
     def test_specific_errors(self):
         cases = [
@@ -298,6 +374,39 @@ class NormalizationTests(unittest.TestCase):
                     resolver.normalize_metadata(data)
                 self.assertEqual(ctx.exception.code, code)
 
+    def test_thumbnail_metadata_is_sanitized_and_prefers_bounded_size(self):
+        formats = [media_format('hd')]
+        result = resolver.normalize_metadata({
+            'title': 'A YouTube clip',
+            'uploader': 'Uploader',
+            'duration': 61,
+            'thumbnails': [
+                {'url': 'http://i.ytimg.com/vi/abc/hqdefault.jpg', 'width': 480},
+                {'url': 'https://evil.example/thumb.jpg', 'width': 1280},
+                {'url': 'https://i.ytimg.com/vi/abc/hq720.jpg', 'width': 1280},
+                {'url': 'https://i.ytimg.com/vi/abc/maxres.jpg', 'width': 1920},
+                {'url': 'https://i.ytimg.com/vi/abc/default.jpg', 'width': 120},
+            ],
+            'formats': formats,
+        }, platform='youtube')
+        self.assertEqual(result['thumbnail'], 'https://i.ytimg.com/vi/abc/hq720.jpg')
+        self.assertEqual(result['title'], 'A YouTube clip')
+        self.assertEqual(result['uploader'], 'Uploader')
+        self.assertEqual(result['duration'], 61)
+
+        direct = resolver.normalize_metadata({
+            'thumbnail': 'https://img.youtube.com/vi/abc/0.jpg',
+            'formats': formats,
+        }, platform='youtube')
+        self.assertEqual(direct['thumbnail'], 'https://img.youtube.com/vi/abc/0.jpg')
+
+        # Non-allowlisted CDNs are omitted instead of exposed to the browser.
+        other = resolver.normalize_metadata({
+            'thumbnail': 'https://video.xx.fbcdn.net/thumb.jpg',
+            'formats': formats,
+        }, platform='facebook')
+        self.assertIsNone(other['thumbnail'])
+
     def test_single_format_fallback(self):
         data = media_format('direct', title='  Hello   world  ', uploader='x' * 250)
         data.pop('formats', None)
@@ -347,6 +456,15 @@ class PreferredFormatTests(unittest.TestCase):
         self.assertEqual(resolver.select_preferred_format(formats, resolution='1080')['id'], '1080p')
         self.assertEqual(resolver.select_preferred_format(formats, resolution='720')['id'], '720p')
         self.assertEqual(resolver.select_preferred_format(formats, resolution='480')['id'], '480p')
+        self.assertEqual(resolver.select_preferred_format(formats, resolution='360')['id'], '480p')
+        low = formats + [
+            {'id': '360p', 'kind': 'video', 'ext': 'mp4', 'height': 360, 'width': 640,
+             'filesize': 500_000, 'has_video': True, 'has_audio': True, 'requires_merge': False},
+        ]
+        self.assertEqual(resolver.select_preferred_format(low, resolution='360')['id'], '360p')
+        self.assertEqual(resolver.select_preferred_format(low, resolution='480')['id'], '480p')
+        low_only = [choice for choice in low if choice['id'] != '480p']
+        self.assertEqual(resolver.select_preferred_format(low_only, resolution='480')['id'], '360p')
         # No choice at or below the cap: smallest listed video, not audio or the largest.
         above = [choice for choice in formats if choice['id'] != '480p']
         self.assertEqual(resolver.select_preferred_format(above, resolution='480')['id'], '720p')

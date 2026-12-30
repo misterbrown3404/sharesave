@@ -3,7 +3,7 @@ import {
   createJob, transition, applyFormat, pickFormat, formatBytes, formatSpeed, formatEta,
   progressFraction, speedBytesPerSecond, etaSeconds, recordSample, encodeFilenameHeader,
   findDuplicate, shouldAutoStart, shouldAutoRetry, RETRYABLE_CODES, LIMIT_BYTES,
-  networkStatus, wifiBlocked, detectCapabilities,
+  networkStatus, wifiBlocked, detectCapabilities, groupFormats,
 } from './download-core.js';
 import {
   DEFAULT_SETTINGS, loadSettings, saveSettings, normalizeSettings,
@@ -21,6 +21,7 @@ let prefs = loadSettings();
 let historyLog = loadHistory();
 let jobs = [];
 let controllers = new Map();
+let thumbnailRequests = new Map();
 let retryTimers = new Map();
 let objectUrlTimers = new Map();
 let panelOpen = false;
@@ -67,6 +68,21 @@ const codeForStatus = (status, supplied) => supplied || ({
   400: 'invalid_url', 409: 'metadata_changed', 413: 'file_too_large', 422: 'request_rejected',
   429: 'rate_limited', 500: 'server_error', 502: 'server_unavailable', 503: 'server_unavailable', 504: 'timeout',
 }[status] || `http_${status}`);
+// Extra honest guidance for media failures. The server message stays visible;
+// this only explains what ShareSave will not do (no bypass, no invented format).
+const ERROR_GUIDANCE = Object.freeze({
+  platform_blocked: 'The platform is refusing requests from this server. ShareSave does not bypass bot checks, use cookies or impersonate sessions. Try again later or use a public source that permits downloads.',
+  auth_required: 'Private, sign-in-only, age-restricted and cookie-gated media is not supported. ShareSave does not access accounts or browser sessions.',
+  region_restricted: 'This source is not available from the server’s region. ShareSave does not use proxies or other circumvention.',
+  playlist_unsupported: 'Paste one video or media link. Playlists, channels, profiles and search pages are not supported.',
+  live_unsupported: 'Live and upcoming streams are not supported. Try a public uploaded video instead.',
+  no_downloadable_formats: 'The source did not list any permitted non-DRM format within the 32 MiB limit. Nothing was downloaded or transcoded.',
+  ffmpeg_required: 'This choice needs FFmpeg on the server. Pick a listed single-file format, or try again when merging is available.',
+  extractor_unavailable: 'Media extraction is not available on this server right now. Direct files and public Mastodon links may still work.',
+  unsupported_source: 'ShareSave only supports direct files, public Mastodon attachments and permitted extractable media pages.',
+  unavailable: 'The media may be removed, private or otherwise unavailable. Check the link in a browser before retrying.',
+  file_too_large: 'Only media up to 32 MiB is supported.',
+});
 
 const route = () => location.hash.slice(1) || 'home';
 const go = p => { if (location.hash === `#${p}`) { renderPage(); window.scrollTo(0, 0); } else location.hash = p; };
@@ -207,16 +223,40 @@ function liveMarkup(job) {
     return `<div class="job-progress"><p class="job-progress-text">Saved successfully to the file you chose. The browser confirmed the write completed.</p></div>`;
   }
   if (state === STATES.FAILED) {
-    return `<div class="job-progress"><p class="job-progress-text" role="alert">${escape(job.error || 'The download failed.')}</p></div>`;
+    const guidance = job.errorCode && ERROR_GUIDANCE[job.errorCode]
+      ? `<p class="job-guidance">${escape(ERROR_GUIDANCE[job.errorCode])}</p>` : '';
+    return `<div class="job-progress"><p class="job-progress-text" role="alert">${escape(job.error || 'The download failed.')}</p>${guidance}</div>`;
   }
   if (state === STATES.CANCELLED) {
     return `<div class="job-progress"><p class="job-progress-text">${escape(job.error || 'Download cancelled. No file was handed to your browser.')}</p></div>`;
   }
   return '';
 }
+function mediaSummaryMarkup(job) {
+  if (job.kind !== 'media' || (!job.title && !job.uploader && !job.duration && !job.thumbnail && !job.thumbnailSrc && !Array.isArray(job.formats))) return '';
+  const title = job.title || jobTitle(job);
+  const meta = [];
+  if (job.uploader) meta.push(job.uploader);
+  if (job.duration != null) { const duration = formatDuration(job.duration); if (duration) meta.push(duration); }
+  if (job.platform_label || job.source) meta.push(job.platform_label || job.source);
+  const ready = job.thumbnailSrc
+    ? `<img src="${escape(job.thumbnailSrc)}" alt="" decoding="async">`
+    : `<span class="media-thumb-placeholder" aria-hidden="true">${job.thumbnailState === 'loading' ? '…' : '▶'}</span>`;
+  return `<div class="media-summary">
+    <span class="media-thumb" data-thumb-slot="${escape(job.id)}">${ready}</span>
+    <div class="media-copy">
+      <strong class="media-title">${escape(title)}</strong>
+      <span class="media-meta">${escape(meta.join(' · ') || 'Public media metadata')}</span>
+    </div>
+  </div>`;
+}
 function formatSelectorMarkup(job, compact = false) {
   if (job.state !== STATES.READY || job.needsChoice || job.kind !== 'media' || !Array.isArray(job.formats) || !job.formats.length) return '';
-  const options = job.formats.map(f => `<option value="${escape(f.id)}" ${f.id === job.format_id ? 'selected' : ''}>${escape(f.label || f.id)}</option>`).join('');
+  const groups = groupFormats(job.formats);
+  const option = f => `<option value="${escape(f.id)}" ${f.id === job.format_id ? 'selected' : ''}>${escape(f.label || f.id)}</option>`;
+  const options = groups.length
+    ? groups.map(group => `<optgroup label="${escape(group.label)}">${group.formats.map(option).join('')}</optgroup>`).join('')
+    : job.formats.map(option).join('');
   const id = `fmt-${compact ? 'p' : 'w'}-${escape(job.id)}`;
   return `<div class="job-format"><label for="${id}">Listed format</label><select id="${id}" class="field" data-format-job="${escape(job.id)}">${options}</select><p class="job-note">${escape(formatMeta(job))}</p></div>`;
 }
@@ -262,6 +302,7 @@ function jobCard(job, { compact = false } = {}) {
       </div>
       <span class="status" data-tone="${tone}">${escape(label)}</span>
     </div>
+    ${mediaSummaryMarkup(job)}
     <div class="job-live" data-live="${escape(job.id)}">${liveMarkup(job)}</div>
     ${formatSelectorMarkup(job, compact)}
     ${choicesMarkup(job)}
@@ -333,7 +374,7 @@ function notificationStatusText() {
 function settings() {
   const resolutionOptions = [
     ['best', 'Best available'], ['1080', '1080p or lower'], ['720', '720p or lower'],
-    ['480', '480p or lower'], ['compact', 'Smallest listed file'], ['audio', 'Audio only when available'],
+    ['480', '480p or lower'], ['360', '360p or lower'], ['compact', 'Smallest listed file'], ['audio', 'Audio only when available'],
   ].map(([v, l]) => `<option value="${v}" ${prefs.resolution === v ? 'selected' : ''}>${l}</option>`).join('');
   const formatOptions = [['auto', 'Auto — use listed formats'], ['mp4', 'MP4 when listed'], ['webm', 'WebM when listed'], ['m4a', 'M4A when listed'], ['mp3', 'MP3 when listed'], ['ogg', 'OGG when listed']]
     .map(([v, l]) => `<option value="${v}" ${prefs.format === v ? 'selected' : ''}>${l}</option>`).join('');
@@ -356,7 +397,7 @@ function settings() {
   </article>`);
 }
 function privacy() {
-  return page('Privacy & limits', 'Your files. Your choice.', 'This build processes permitted direct files, public Mastodon status attachments, and public media pages resolved through its extractor.', `<article class="card"><h3>What this build does</h3><p>Links are sent to the server for inspection. Direct files are streamed through the server (maximum 32 MiB) and validated before/while bytes transfer. Extractable public media pages are resolved with yt-dlp, downloaded to a temporary server file (maximum 32 MiB), validated, streamed to your browser, and deleted after the request. If you choose a save destination with a supported browser picker, the file is written to that chosen file; otherwise the transfer is handed to your browser. History and settings stay on this device if enabled, and active download progress lives in memory in this tab; reloading or closing the tab interrupts active transfers. The circular download manager and notifications never send your data to another service.</p><h3>What it does not do</h3><p>No private or authenticated content, cookie or browser-profile access, DRM bypass, playlists, live streams, silent gallery access, background clipboard monitoring (Paste reads the clipboard only when you tap it), or executable/active files. Instagram, TikTok, Reddit and some other platforms currently require login or block server requests; the app reports that instead of offering a download. Platform coverage and its limits are documented in the project's platform evaluation. The production privacy notice and operational security review are still pending.</p></article>`);
+  return page('Privacy & limits', 'Your files. Your choice.', 'This build processes permitted direct files, public Mastodon status attachments, and public media pages resolved through its extractor.', `<article class="card"><h3>What this build does</h3><p>Links are sent to the server for inspection. Direct files are streamed through the server (maximum 32 MiB) and validated before/while bytes transfer. Extractable public media pages are resolved with yt-dlp, downloaded to a temporary server file (maximum 32 MiB), validated, streamed to your browser, and deleted after the request. Available YouTube thumbnails are fetched through a bounded same-origin proxy from allowlisted image CDNs and are not persisted. If you choose a save destination with a supported browser picker, the file is written to that chosen file; otherwise the transfer is handed to your browser. History and settings stay on this device if enabled, and active download progress lives in memory in this tab; reloading or closing the tab interrupts active transfers. The circular download manager and notifications never send your data to another service.</p><h3>What it does not do</h3><p>No private or authenticated content, cookie or browser-profile access, DRM bypass, playlists, live streams, silent gallery access, background clipboard monitoring (Paste reads the clipboard only when you tap it), or executable/active files. Instagram, TikTok, Reddit and some other platforms currently require login or block server requests; the app reports that instead of offering a download. Platform coverage and its limits are documented in the project's platform evaluation. The production privacy notice and operational security review are still pending.</p></article>`);
 }
 
 /* ---------- Chrome: persistent indicator and manager ---------- */
@@ -562,6 +603,7 @@ function trimJobs() {
   const terminal = jobs.filter(job => isTerminalState(job.state));
   const kept = new Set(active.map(job => job.id));
   for (const job of terminal.slice(0, 20)) kept.add(job.id);
+  for (const job of jobs) if (!kept.has(job.id)) abortThumbnail(job);
   jobs = jobs.filter(job => kept.has(job.id));
 }
 function clearRetryTimer(job) {
@@ -635,6 +677,47 @@ function enqueue(text, { trigger = 'input', shared = false, url = null } = {}) {
   renderChrome();
   processQueue();
   return job;
+}
+function abortThumbnail(job) {
+  if (!job) return;
+  const own = thumbnailRequests.get(job.id);
+  if (own) { thumbnailRequests.delete(job.id); own.abort(); }
+  if (job.thumbnailState === 'loading') job.thumbnailState = job.thumbnailSrc ? 'loaded' : (job.thumbnail ? 'idle' : 'failed');
+}
+async function loadThumbnail(job) {
+  if (!job || !job.thumbnail || job.thumbnailState !== 'idle') return;
+  if (thumbnailRequests.has(job.id)) return;
+  job.thumbnailState = 'loading';
+  const own = new AbortController();
+  thumbnailRequests.set(job.id, own);
+  try {
+    const res = await fetch('/api/thumbnail', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: job.thumbnail }), signal: own.signal, credentials: 'same-origin',
+    });
+    if (!res.ok) throw new Error('thumbnail unavailable');
+    const blob = await res.blob();
+    if (!blob.size || !String(blob.type || '').startsWith('image/')) throw new Error('thumbnail invalid');
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(reader.error || new Error('thumbnail read failed'));
+      reader.readAsDataURL(blob);
+    });
+    if (!dataUrl.startsWith('data:image/')) throw new Error('thumbnail invalid');
+    if (!jobs.includes(job)) return;
+    job.thumbnailSrc = dataUrl;
+    job.thumbnailState = 'loaded';
+    for (const slot of $$('[data-thumb-slot]')) {
+      if (slot.dataset.thumbSlot === job.id) slot.innerHTML = `<img src="${escape(dataUrl)}" alt="" decoding="async">`;
+    }
+  } catch {
+    if (jobs.includes(job) && job.thumbnailState === 'loading') {
+      job.thumbnailState = own.signal.aborted ? (job.thumbnailSrc ? 'loaded' : 'idle') : 'failed';
+    }
+  } finally {
+    if (thumbnailRequests.get(job.id) === own) thumbnailRequests.delete(job.id);
+  }
 }
 function processQueue() {
   const candidates = [...jobs].reverse().filter(job => job.state === STATES.QUEUED);
@@ -722,8 +805,19 @@ async function runResolve(job) {
       const formats = Array.isArray(data.formats) ? data.formats : [];
       const choice = pickFormat(formats, prefs, data.selected);
       if (!choice) throw makeError('No downloadable formats were returned.', 'no_downloadable_formats', 422);
+      const previousThumb = job.thumbnail;
       Object.assign(job, data, { kind: 'media', formats, resolved: true, needsChoice: false, approved: false });
       applyFormat(job, choice);
+      if (job.thumbnail) {
+        if (!(job.thumbnailState === 'loaded' && previousThumb === job.thumbnail && job.thumbnailSrc)) {
+          job.thumbnailSrc = null;
+          job.thumbnailState = 'idle';
+          loadThumbnail(job);
+        }
+      } else {
+        job.thumbnailSrc = null;
+        job.thumbnailState = 'failed';
+      }
       transition(job, STATES.VALIDATING);
       syncAll();
       transition(job, STATES.READY);
@@ -983,6 +1077,7 @@ function handleJobError(job, e, phase, own) {
 function cancelJob(job) {
   if (!job || isTerminalState(job.state)) return;
   clearRetryTimer(job);
+  abortThumbnail(job);
   const own = controllers.get(job.id);
   if (own) {
     own.abort();
@@ -1008,6 +1103,7 @@ function retryJob(job) {
     resolved: needsResolve ? false : job.resolved,
   });
   transition(job, STATES.QUEUED);
+  if (job.thumbnail && ['idle', 'failed'].includes(job.thumbnailState)) loadThumbnail(job);
   syncAll({ announceJob: job });
   processQueue();
 }

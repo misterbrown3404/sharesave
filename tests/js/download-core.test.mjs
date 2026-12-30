@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   STATES, STATE_LABELS, LIMIT_BYTES, DUPLICATE_WINDOW_MS,
   canTransition, transition, createJob, isActiveState, isTerminalState, isSlotState,
-  stateLabel, stateTone, applyFormat, pickFormat,
+  stateLabel, stateTone, applyFormat, pickFormat, groupFormats,
   formatBytes, formatSpeed, formatEta, progressFraction,
   recordSample, speedBytesPerSecond, etaSeconds, encodeFilenameHeader,
   findDuplicate, shouldAutoStart, shouldAutoRetry,
@@ -94,6 +94,9 @@ test('pickFormat chooses best, capped resolutions, compact and audio honestly', 
   assert.equal(pickFormat(videoList, { resolution: '1080' }).id, 'a');
   assert.equal(pickFormat(videoList, { resolution: '720' }).id, 'b');
   assert.equal(pickFormat(videoList, { resolution: '480' }).id, 'c');
+  const lowList = [...videoList, { id: 'e', kind: 'video', ext: 'mp4', height: 360, width: 640, filesize: 3_000_000, has_audio: true }];
+  assert.equal(pickFormat(lowList, { resolution: '360' }).id, 'e');
+  assert.equal(pickFormat(videoList, { resolution: '360' }).id, 'c');
   assert.equal(pickFormat(videoList, { resolution: 'compact' }).id, 'd');
   assert.equal(pickFormat(videoList, { resolution: 'audio' }).id, 'd');
   assert.equal(pickFormat(videoList, { prefer: 'audio' }).id, 'd');
@@ -123,6 +126,28 @@ test('pickFormat compact without sizes picks smallest dimensions', () => {
     { id: 'z', kind: 'video', height: 720, width: 1280, filesize: null },
   ];
   assert.equal(pickFormat(unknown, { resolution: 'compact' }).id, 'y');
+});
+
+test('groupFormats groups video, merged, audio and unknown kinds honestly', () => {
+  const formats = [
+    { id: 'v', kind: 'video', label: 'Video' },
+    { id: 'm', kind: 'merged', label: 'Merged' },
+    { id: 'a', kind: 'audio', label: 'Audio' },
+    { id: 'o', kind: 'weird', label: 'Other' },
+  ];
+  const groups = groupFormats(formats);
+  assert.deepEqual(groups.map(g => g.kind), ['video', 'merged', 'audio', 'other']);
+  assert.deepEqual(groups.map(g => g.formats.map(f => f.id)), [['v'], ['m'], ['a'], ['o']]);
+  assert.deepEqual(groupFormats([{ id: 'a', kind: 'audio' }]).map(g => g.kind), ['audio']);
+  assert.deepEqual(groupFormats([]), []);
+  assert.deepEqual(groupFormats(null), []);
+});
+
+test('createJob includes honest thumbnail state fields', () => {
+  const job = createJob({ url: 'https://youtu.be/mFNnA20hBc4' });
+  assert.equal(job.thumbnail, null);
+  assert.equal(job.thumbnailSrc, null);
+  assert.equal(job.thumbnailState, 'idle');
 });
 
 test('applyFormat copies format metadata onto a job', () => {

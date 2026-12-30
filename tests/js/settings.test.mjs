@@ -22,6 +22,8 @@ test('default settings have auto download on and conservative limits', () => {
   assert.deepEqual(normalizeSettings(undefined), { ...DEFAULT_SETTINGS });
   assert.deepEqual(normalizeSettings([]), { ...DEFAULT_SETTINGS });
   assert.equal(RESOLUTIONS.includes('best'), true);
+  assert.equal(RESOLUTIONS.includes('360'), true);
+  assert.equal(normalizeSettings({ resolution: '360' }).resolution, '360');
   assert.equal(FORMATS.includes('auto'), true);
 });
 

@@ -31,7 +31,7 @@ import urllib.request
 from resolver import (EXTENSION_MIMES, LIMIT_BYTES, ExtractionError, FORMAT_ID_RE,
                       classify_extractor_error, is_safe_format_id, mime_for_ext,
                       normalize_metadata, platform_for, safe_https_media_url,
-                      safe_name, threads_post_code)
+                      safe_name, threads_post_code, youtube_video_url)
 
 STDOUT_LIMIT = 4 * 1024 * 1024
 STDERR_LIMIT = 64 * 1024
@@ -836,12 +836,19 @@ def _threads_metadata(url, deadline, resolve_public):
         proxy.stop()
 
 
+def _canonical_url(url):
+    if platform_for(url) == 'youtube':
+        return youtube_video_url(url)
+    return url
+
+
 def metadata(url, deadline, resolve_public, ytdlp_bin=None, platform=None):
     ytdlp_bin = ytdlp_bin or find_ytdlp()
     if not ytdlp_bin:
         raise ExtractionError('extractor_unavailable', 'Media extraction from web pages is not available because the yt-dlp extractor is not installed.')
     if threads_post_code(url):
         return _threads_metadata(url, deadline, resolve_public)
+    url = _canonical_url(url)
     tempbase = tempfile.mkdtemp(prefix='sharesave-ytdlp-')
     tempdir = os.path.join(tempbase, 'work')
     homedir = os.path.join(tempbase, 'home')
@@ -925,6 +932,7 @@ def download(url, selector, deadline, resolve_public, platform=None, ytdlp_bin=N
     ffmpeg_bin = ffmpeg_bin or find_ffmpeg()
     if '+' in selector and not ffmpeg_bin:
         raise ExtractionError('ffmpeg_required', 'Merged video and audio formats require FFmpeg on the server.')
+    url = _canonical_url(url)
     tempbase = tempfile.mkdtemp(prefix='sharesave-media-')
     tempdir = os.path.join(tempbase, 'work')
     homedir = os.path.join(tempbase, 'home')

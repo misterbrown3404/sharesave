@@ -195,6 +195,9 @@ class ProcessTests(TemporaryDirectory):
             self.assertIn(flag, args)
         self.assertEqual(args[args.index('--proxy') + 1], 'http://127.0.0.1:9999')
         self.assertEqual(args[args.index('--paths') + 1], '/work')
+        for forbidden in ('--cookies', '--cookies-from-browser', '--extractor-args',
+                          '--impersonate', '--user-agent', '--referer', '--add-header'):
+            self.assertNotIn(forbidden, args)
         self.assertEqual(ytdlp._proxy_env('http://127.0.0.1:9999')['HTTPS_PROXY'], 'http://127.0.0.1:9999')
         self.assertEqual(ytdlp._proxy_env('http://127.0.0.1:9999')['NO_PROXY'], '')
 
@@ -292,6 +295,62 @@ class MetadataTests(TemporaryDirectory):
         self.assertFalse(result['ffmpeg'])
         self.assertEqual([item['id'] for item in result['formats']], ['hd', 'sd', 'audio'])
         self.assertFalse(os.path.exists(os.path.join(self.temp.name, '__pycache__')))
+
+    def test_youtube_metadata_uses_canonical_url_and_sanitized_thumbnail(self):
+        record = os.path.join(self.temp.name, 'youtube-args.json')
+        payload = {
+            'title': 'A public Short',
+            'uploader': 'Example Channel',
+            'duration': 42,
+            'thumbnail': 'https://i.ytimg.com/vi/mFNnA20hBc4/hqdefault.jpg',
+            'thumbnails': [
+                {'url': 'https://evil.example/thumb.jpg', 'width': 1280},
+                {'url': 'https://i.ytimg.com/vi/mFNnA20hBc4/hqtrue.jpg', 'width': 1280},
+                {'url': 'https://i.ytimg.com/vi/mFNnA20hBc4/hqdefault.jpg', 'width': 480},
+            ],
+            'formats': [
+                {'format_id': '18', 'ext': 'mp4', 'url': 'https://rr1.googlevideo.com/v18',
+                 'protocol': 'https', 'vcodec': 'avc1', 'acodec': 'mp4a',
+                 'width': 640, 'height': 360, 'filesize': 1_000_000},
+            ],
+        }
+        script = make_script(self.temp.name, 'yt-dlp-youtube', (
+            'import json, sys\n'
+            'open(' + repr(record) + ', "w").write(json.dumps(sys.argv))\n'
+            'sys.stdout.write(' + repr(json.dumps(payload)) + ')\n'
+        ))
+        with patch.object(ytdlp, 'find_ffmpeg', return_value=None):
+            result = ytdlp.metadata(
+                'https://youtube.com/shorts/mFNnA20hBc4?si=tracking', time.monotonic() + 5,
+                lambda host, deadline: '93.184.216.34', ytdlp_bin=script)
+        self.assertEqual(result['platform'], 'youtube')
+        self.assertEqual(result['platform_label'], 'YouTube')
+        self.assertEqual(result['title'], 'A public Short')
+        self.assertEqual(result['uploader'], 'Example Channel')
+        self.assertEqual(result['duration'], 42)
+        self.assertEqual(result['thumbnail'], 'https://i.ytimg.com/vi/mFNnA20hBc4/hqtrue.jpg')
+        self.assertEqual([item['id'] for item in result['formats']], ['18'])
+        args = json.loads(Path(record).read_text())
+        self.assertEqual(args[-1], 'https://www.youtube.com/watch?v=mFNnA20hBc4')
+        for forbidden in ('--cookies', '--cookies-from-browser', '--extractor-args',
+                          '--impersonate', '--user-agent', '--referer'):
+            self.assertNotIn(forbidden, args)
+
+    def test_youtube_bot_check_is_reported_without_bypass(self):
+        script = make_script(self.temp.name, 'yt-dlp-youtube-blocked', (
+            'import sys\n'
+            'sys.stderr.write("ERROR: Sign in to confirm you\\u2019re not a bot. '
+            'Use --cookies-from-browser or --cookies for the authentication.")\n'
+            'sys.exit(1)\n'
+        ))
+        with patch.object(ytdlp, 'find_ffmpeg', return_value=None):
+            with self.assertRaises(resolver.ExtractionError) as ctx:
+                ytdlp.metadata(
+                    'https://www.youtube.com/watch?v=mFNnA20hBc4', time.monotonic() + 5,
+                    lambda host, deadline: '93.184.216.34', ytdlp_bin=script)
+        self.assertEqual(ctx.exception.code, 'platform_blocked')
+        self.assertEqual(ctx.exception.status, 422)
+        self.assertIn('blocking', ctx.exception.message)
 
     def test_metadata_errors_are_mapped(self):
         cases = [
@@ -777,6 +836,28 @@ class DownloadTests(TemporaryDirectory):
         self.assertEqual(item['name'], 'sharesave-generic.mp4')
         self.assertEqual(item['tempdir'], created[0])
         self.assertEqual(Path(item['path']).read_bytes(), b'media-bytes')
+
+    def test_download_youtube_url_uses_canonical_watch_link(self):
+        record = os.path.join(self.temp.name, 'youtube-download-args.json')
+        script = make_script(self.temp.name, 'yt-dlp-youtube-download', (
+            'import json, sys\n'
+            'open(' + repr(record) + ', "w").write(json.dumps(sys.argv))\n'
+            'open("download.mp4", "wb").write(b"youtube-bytes")\n'
+        ))
+        with patch.object(ytdlp, 'find_ffmpeg', return_value=None):
+            item = ytdlp.download(
+                'https://youtu.be/mFNnA20hBc4?si=tracking', '18',
+                time.monotonic() + 15, lambda host, deadline: '93.184.216.34',
+                ytdlp_bin=script)
+        self.addCleanup(lambda: os.path.exists(item['tempdir']) and
+                        __import__('shutil').rmtree(item['tempdir'], ignore_errors=True))
+        self.assertEqual(item['name'], 'sharesave-youtube.mp4')
+        self.assertEqual(Path(item['path']).read_bytes(), b'youtube-bytes')
+        args = json.loads(Path(record).read_text())
+        self.assertEqual(args[-1], 'https://www.youtube.com/watch?v=mFNnA20hBc4')
+        for forbidden in ('--cookies', '--cookies-from-browser', '--extractor-args',
+                          '--impersonate', '--user-agent', '--referer'):
+            self.assertNotIn(forbidden, args)
 
     def test_download_facebook_share_link_uses_canonical_post(self):
         script = make_script(self.temp.name, 'yt-dlp-share-download', (

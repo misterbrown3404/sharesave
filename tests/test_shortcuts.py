@@ -616,6 +616,9 @@ class ShortcutApiTests(unittest.TestCase):
             {'id': 'sd', 'name': 'clip.webm', 'mime': 'video/webm', 'ext': 'webm', 'label': '720p WebM',
              'height': 720, 'width': 1280, 'filesize': 800, 'has_video': True, 'has_audio': True,
              'requires_merge': False, 'kind': 'video'},
+            {'id': 'ld', 'name': 'clip.mp4', 'mime': 'video/mp4', 'ext': 'mp4', 'label': '360p MP4',
+             'height': 360, 'width': 640, 'filesize': 500, 'has_video': True, 'has_audio': True,
+             'requires_merge': False, 'kind': 'video'},
             {'id': 'audio', 'name': 'track.m4a', 'mime': 'audio/mp4', 'ext': 'm4a', 'label': 'Audio M4A',
              'height': None, 'width': None, 'filesize': 400, 'has_video': False, 'has_audio': True,
              'requires_merge': False, 'kind': 'audio'},
@@ -627,6 +630,7 @@ class ShortcutApiTests(unittest.TestCase):
         payloads = {
             'hd': ('clip.mp4', 'video/mp4', b'\x00\x00\x00\x18ftypmp42' + b'\x00' * 8),
             'sd': ('clip.webm', 'video/webm', b'\x1a\x45\xdf\xa3' + b'\x00' * 20),
+            'ld': ('clip.mp4', 'video/mp4', b'\x00\x00\x00\x18ftypmp42' + b'\x00' * 8),
             'audio': ('track.m4a', 'audio/mp4', b'\x00\x00\x00\x18ftypM4A ' + b'\x00' * 8),
         }
         selectors = []
@@ -644,7 +648,8 @@ class ShortcutApiTests(unittest.TestCase):
             ({'resolution': '720'}, 'sd', 'video/webm', 'photos'),
             ({'prefer': 'audio'}, 'audio', 'audio/mp4', 'files'),
             ({'format': 'webm'}, 'sd', 'video/webm', 'photos'),
-            ({'resolution': '480'}, 'sd', 'video/webm', 'photos'),
+            ({'resolution': '480'}, 'ld', 'video/mp4', 'photos'),
+            ({'resolution': '360'}, 'ld', 'video/mp4', 'photos'),
             ({'format_id': 'hd', 'resolution': '720'}, 'hd', 'video/mp4', 'photos'),
         ]
         with patch('server.resolve_url', return_value=info), \
@@ -663,7 +668,7 @@ class ShortcutApiTests(unittest.TestCase):
                     download = client.get(path)
                     self.assertEqual(download.status_code, 200)
                     self.assertEqual(download.content, payloads[selector][2])
-        self.assertEqual(selectors, ['sd', 'audio', 'sd', 'sd', 'hd'])
+        self.assertEqual(selectors, ['sd', 'audio', 'sd', 'ld', 'ld', 'hd'])
         self.assertEqual(self.staged_dirs(), [])
         self.assertEqual(self.lease_count(), 0)
 
@@ -874,7 +879,7 @@ class IosPageTests(unittest.TestCase):
         self.assertEqual(data['poll_after_ms'], 2000)
         self.assertEqual(data['max_poll_attempts'], 30)
         self.assertEqual(data['prefer_options'], ['best', 'compact', 'audio'])
-        self.assertEqual(data['resolution_options'], ['best', '1080', '720', '480', 'compact', 'audio'])
+        self.assertEqual(data['resolution_options'], ['best', '1080', '720', '480', '360', 'compact', 'audio'])
         self.assertEqual(data['format_options'], ['auto', 'mp4', 'webm', 'm4a', 'mp3', 'ogg'])
         self.assertTrue(data['format_id_supported'])
         self.assertTrue(data['idempotency_key_supported'])
@@ -943,8 +948,8 @@ class IosPageTests(unittest.TestCase):
         self.assertIn('asynchronous API recipe', app_js)
         self.assertNotIn('web-share flow', app_js)
         shell_js = client.get('/sw.js').text
-        self.assertIn('sharesave-shell-v9', shell_js)
-        self.assertNotIn('sharesave-shell-v8', shell_js)
+        self.assertIn('sharesave-shell-v10', shell_js)
+        self.assertNotIn('sharesave-shell-v9', shell_js)
         self.assertIn('/theme.js', shell_js)
         for module in ('/theme.js', '/download-core.js', '/settings.js'):
             self.assertIn(module, shell_js)
